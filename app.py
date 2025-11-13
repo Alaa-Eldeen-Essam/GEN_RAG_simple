@@ -6,10 +6,11 @@ import docx
 import uuid
 from datetime import datetime
 from dotenv import load_dotenv
+from langchain_community.embeddings import HuggingFaceInferenceAPIEmbeddings
 
 from langchain_text_splitters import CharacterTextSplitter
 from langchain_community.vectorstores import FAISS
-from langchain_community.embeddings import HuggingFaceEmbeddings
+# from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_groq import ChatGroq
 from langchain.chains import RetrievalQA
 from langchain_core.prompts import PromptTemplate
@@ -214,12 +215,20 @@ def process_files(uploaded_files):
 def build_vectorstore(text: str):
     if not text or not text.strip():
         raise ValueError("No extractable text found in uploaded files.")
+
     splitter = CharacterTextSplitter(chunk_size=300, chunk_overlap=50)
     docs = splitter.create_documents([text])
     docs = [d for d in docs if getattr(d, "page_content", "").strip()]
+
     if not docs:
         raise ValueError("No chunks were created from your files.")
-    embedder = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+
+    HF_API_KEY = st.secrets.get("HF_API_KEY", os.getenv("HF_API_KEY"))
+    embedder = HuggingFaceInferenceAPIEmbeddings(
+        api_key=HF_API_KEY,
+        model_name="sentence-transformers/all-MiniLM-L6-v2"
+    )
+
     return FAISS.from_documents(docs, embedder)
 
 
