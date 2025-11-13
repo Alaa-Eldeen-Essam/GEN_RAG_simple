@@ -15,6 +15,29 @@ from langchain.chains import RetrievalQA
 from langchain_core.prompts import PromptTemplate
 
 
+class HFRouterEmbeddings(Embeddings):
+    def __init__(self, model: str, api_key: str):
+        self.model = model
+        self.api_key = api_key
+        self.url = f"https://router.huggingface.co/hf-inference/embeddings/{model}"
+
+    def _embed(self, texts):
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        payload = {"inputs": texts}
+
+        res = requests.post(self.url, headers=headers, json=payload)
+        if res.status_code != 200:
+            raise ValueError(f"HF embeddings error {res.status_code}: {res.text}")
+
+        data = res.json()
+        return data["embeddings"]
+
+    def embed_query(self, text: str):
+        return self._embed([text])[0]
+
+    def embed_documents(self, texts):
+        return self._embed(texts)
+
 # ==========================================================
 # 1) STREAMLIT CONFIG + UI STYLES
 # ==========================================================
@@ -176,11 +199,10 @@ def build_vectorstore(text):
     splitter = CharacterTextSplitter(chunk_size=300, chunk_overlap=50)
     docs = splitter.create_documents([text])
 
-    embedder = HFWorkingEmbeddings(
-        model="sentence-transformers/all-MiniLM-L6-v2",
-        api_key=HF_API_KEY,
-    )
-
+    embedder = HFRouterEmbeddings(
+    model="intfloat/multilingual-e5-small",
+    api_key=HF_API_KEY
+)
     # Test
     test = embedder.embed_query("hello world")
     if not test:
