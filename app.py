@@ -5,6 +5,7 @@ import pdfplumber
 import docx
 import requests
 from dotenv import load_dotenv
+from huggingface_hub import InferenceClient
 
 from langchain_text_splitters import CharacterTextSplitter
 from langchain_community.vectorstores import FAISS
@@ -87,45 +88,29 @@ GROQ_API_KEY = _secret("GROQ_API_KEY")
 HF_API_KEY = _secret("HF_API_KEY")
 
 if not GROQ_API_KEY:
-    st.error("❌ Missing GROQ_API_KEY in secrets.")
+    st.error("❌ Missing GROQ_API_KEY")
     st.stop()
 
 if not HF_API_KEY:
-    st.error("❌ Missing HF_API_KEY in secrets.")
+    st.error("❌ Missing HF_API_KEY")
     st.stop()
 
 
 # ==========================================================
-# 3) CUSTOM HF ROUTER EMBEDDINGS CLASS (NEW API)
+# 3) CUSTOM HF EMBEDDINGS USING InferenceClient
 # ==========================================================
 
-class HFRouterEmbeddings(Embeddings):
+class HFHubEmbeddings(Embeddings):
 
     def __init__(self, model: str, api_key: str):
         self.model = model
-        self.api_key = api_key
-        self.url = f"https://router.huggingface.co/hf-inference/embeddings/{model}"
+        self.client = InferenceClient(api_key=api_key)
 
     def embed_query(self, text: str):
-        return self._embed([text])[0]
+        return self.client.feature_extraction(text, model=self.model)
 
     def embed_documents(self, texts):
-        return self._embed(texts)
-
-    def _embed(self, texts):
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        payload = {"inputs": texts}
-
-        res = requests.post(self.url, headers=headers, json=payload)
-
-        if res.status_code != 200:
-            st.error(f"HF Router Error: {res.text}")
-            return [[]]
-
-        data = res.json()
-
-        # HF returns: {"embeddings": [[...], [...]]}
-        return data.get("embeddings", [[]])
+        return [self.client.feature_extraction(t, model=self.model) for t in texts]
 
 
 # ==========================================================
@@ -215,15 +200,15 @@ def build_vectorstore(text):
     splitter = CharacterTextSplitter(chunk_size=300, chunk_overlap=50)
     docs = splitter.create_documents([text])
 
-    embedder = HFRouterEmbeddings(
-        model="intfloat/multilingual-e5-small",
+    embedder = HFHubEmbeddings(
+        model="sentence-transformers/all-MiniLM-L6-v2",  # Your choice
         api_key=HF_API_KEY
     )
 
-    # Test embed
+    # Test embedding
     vec = embedder.embed_query("hello world")
     if not vec or len(vec) < 10:
-        st.error("❌ Embedding failed. Check HF API key.")
+        st.error("❌ Embedding failed. Check HF_API_KEY or model permission.")
         st.stop()
 
     return FAISS.from_documents(docs, embedder)
@@ -285,16 +270,16 @@ def learn_memory(q):
     if "انا اسمي" in ql:
         st.session_state.memory["name"] = ql.split("انا اسمي")[1].strip()
 
-    if any(w in ql for w in ["arabic", "عربي"]):
+    if "arabic" in ql or "عربي" in ql:
         st.session_state.memory["language"] = "arabic"
-    if any(w in ql for w in ["english", "انجليزي"]):
+    if "english" in ql or "انجليزي" in ql:
         st.session_state.memory["language"] = "english"
 
     for w in ql.split():
         st.session_state.memory["topics"][w] = st.session_state.memory["topics"].get(w, 0) + 1
 
 
-# Render chat
+# Render chat history
 for msg in st.session_state.chat:
     with st.chat_message(msg["role"], avatar="🧑" if msg["role"] == "user" else "🤖"):
         bubble = "bubble-user" if msg["role"] == "user" else "bubble-assistant"
