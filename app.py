@@ -188,6 +188,12 @@ def build_vectorstore(text):
         api_key=HF_API_KEY,
         model_name="BAAI/bge-small-en-v1.5"
     )
+    test_vec = embedder.embed_query("hello world")
+
+    if not test_vec or len(test_vec) == 0:
+        st.error("❌ HuggingFace API returned no embeddings. Check HF_API_KEY or model availability.")
+        st.stop()
+
 
     # DEBUG TEST — prevents FAISS crash
     test_vec = embedder.embed_query("hello world")
