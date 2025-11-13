@@ -5,7 +5,6 @@ import pdfplumber
 import docx
 import requests
 from dotenv import load_dotenv
-from huggingface_hub import InferenceClient
 
 from langchain_text_splitters import CharacterTextSplitter
 from langchain_community.vectorstores import FAISS
@@ -81,36 +80,67 @@ st.caption("Answering from your PDF/TXT/DOCX documents with memory, edits, and a
 # 2) API KEYS
 # ==========================================================
 
-def _secret(key):
-    return st.secrets.get(key, os.getenv(key))
+def _secret(key: str):
+    # Try Streamlit secrets first, then environment variables
+    try:
+        return st.secrets[key]
+    except Exception:
+        return os.getenv(key)
 
 GROQ_API_KEY = _secret("GROQ_API_KEY")
 HF_API_KEY = _secret("HF_API_KEY")
 
 if not GROQ_API_KEY:
-    st.error("❌ Missing GROQ_API_KEY")
+    st.error("❌ Missing GROQ_API_KEY (set in .env or Streamlit secrets)")
     st.stop()
 
 if not HF_API_KEY:
-    st.error("❌ Missing HF_API_KEY")
+    st.error("❌ Missing HF_API_KEY (set in .env or Streamlit secrets)")
     st.stop()
 
 
 # ==========================================================
-# 3) CUSTOM HF EMBEDDINGS USING InferenceClient
+# 3) CUSTOM HF EMBEDDINGS USING NEW ROUTER ENDPOINT
 # ==========================================================
 
-class HFHubEmbeddings(Embeddings):
+class HFRouterEmbeddings(Embeddings):
+    """
+    Custom embedding class that calls the *new* Hugging Face router endpoint:
+
+    POST https://router.huggingface.co/hf-inference/embeddings/{model}
+
+    This completely avoids the deprecated api-inference feature-extraction pipeline.
+    """
 
     def __init__(self, model: str, api_key: str):
         self.model = model
-        self.client = InferenceClient(api_key=api_key)
+        self.api_key = api_key
+        self.url = f"https://router.huggingface.co/hf-inference/embeddings/{model}"
+
+    def _embed(self, texts):
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        payload = {"inputs": texts}
+
+        resp = requests.post(self.url, headers=headers, json=payload, timeout=60)
+
+        if resp.status_code != 200:
+            raise RuntimeError(f"HF embeddings error {resp.status_code}: {resp.text}")
+
+        data = resp.json()
+        # Router usually returns {"embeddings": [[...], [...]]}
+        if isinstance(data, dict) and "embeddings" in data:
+            return data["embeddings"]
+        # Fallback: sometimes might return a raw list of vectors
+        if isinstance(data, list):
+            return data
+
+        raise RuntimeError(f"Unexpected HF embeddings response format: {data}")
 
     def embed_query(self, text: str):
-        return self.client.feature_extraction(text, model=self.model)
+        return self._embed([text])[0]
 
     def embed_documents(self, texts):
-        return [self.client.feature_extraction(t, model=self.model) for t in texts]
+        return self._embed(texts)
 
 
 # ==========================================================
@@ -139,7 +169,7 @@ MEMORY:
 
 You fully understand Arabic, Egyptian dialect, and English.
 
-If answer is not found → say:
+If answer is not found in the context → say:
 "المعلومة مش موجودة في الملفات اللي رفعتها"
 """
 
@@ -161,7 +191,7 @@ PROMPT_TEMPLATE = """
 # 6) FILE PROCESSORS
 # ==========================================================
 
-def read_pdf(path):
+def read_pdf(path: str) -> str:
     text = ""
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages:
@@ -170,46 +200,50 @@ def read_pdf(path):
                 text += t + "\n"
     return text
 
-def read_docx(path):
+def read_docx(path: str) -> str:
     doc = docx.Document(path)
     return "\n".join([p.text for p in doc.paragraphs])
 
-def process_files(files):
+def process_files(files) -> str:
     combined = ""
     for f in files:
-        temp = os.path.join(tempfile.gettempdir(), f.name)
-        with open(temp, "wb") as out:
+        temp_path = os.path.join(tempfile.gettempdir(), f.name)
+        with open(temp_path, "wb") as out:
             out.write(f.read())
 
-        if f.name.endswith(".pdf"):
-            combined += read_pdf(temp)
-        elif f.name.endswith(".docx"):
-            combined += read_docx(temp)
-        elif f.name.endswith(".txt"):
-            combined += open(temp, encoding="utf-8").read()
+        if f.name.lower().endswith(".pdf"):
+            combined += read_pdf(temp_path)
+        elif f.name.lower().endswith(".docx"):
+            combined += read_docx(temp_path)
+        elif f.name.lower().endswith(".txt"):
+            with open(temp_path, encoding="utf-8", errors="ignore") as txt:
+                combined += txt.read()
 
     return combined
 
 
 # ==========================================================
-# 7) VECTORSTORE (FAISS)
+# 7) VECTORSTORE (FAISS + HF ROUTER EMBEDDINGS)
 # ==========================================================
 
 @st.cache_resource(show_spinner="🔍 Building embeddings and FAISS index...")
-def build_vectorstore(text):
+def build_vectorstore(text: str):
+    if not text or not text.strip():
+        raise ValueError("Uploaded files did not contain any readable text.")
+
     splitter = CharacterTextSplitter(chunk_size=300, chunk_overlap=50)
     docs = splitter.create_documents([text])
 
-    embedder = HFHubEmbeddings(
-        model="sentence-transformers/all-MiniLM-L6-v2",  # Your choice
-        api_key=HF_API_KEY
+    # HF model: you can change to any embedding-capable model you like
+    embedder = HFRouterEmbeddings(
+        model="sentence-transformers/all-MiniLM-L6-v2",
+        api_key=HF_API_KEY,
     )
 
-    # Test embedding
-    vec = embedder.embed_query("hello world")
-    if not vec or len(vec) < 10:
-        st.error("❌ Embedding failed. Check HF_API_KEY or model permission.")
-        st.stop()
+    # quick sanity check
+    test_vec = embedder.embed_query("hello world")
+    if not test_vec or len(test_vec) == 0:
+        raise RuntimeError("Empty embedding from HF router. Check HF_API_KEY or model.")
 
     return FAISS.from_documents(docs, embedder)
 
@@ -220,14 +254,20 @@ def build_vectorstore(text):
 
 with st.sidebar:
     st.subheader("📁 Upload Files")
-    uploaded = st.file_uploader(
-        "Upload PDF, DOCX, TXT", type=["pdf", "txt", "docx"], accept_multiple_files=True
+    uploaded_files = st.file_uploader(
+        "Upload PDF, DOCX, TXT",
+        type=["pdf", "txt", "docx"],
+        accept_multiple_files=True,
     )
 
     st.write("---")
 
     if st.button("Reset Memory"):
-        st.session_state.memory = {"name": None, "language": "arabic_or_english", "topics": {}}
+        st.session_state.memory = {
+            "name": None,
+            "language": "arabic_or_english",
+            "topics": {},
+        }
         st.success("Memory reset.")
 
     if st.button("Reset Chat"):
@@ -239,42 +279,51 @@ with st.sidebar:
 # 9) LOAD & VECTORIZE
 # ==========================================================
 
-if not uploaded:
+if not uploaded_files:
     st.info("📥 Upload files to start your RAG chatbot.")
     st.stop()
 
-full_text = process_files(uploaded)
-vectorstore = build_vectorstore(full_text)
+full_text = process_files(uploaded_files)
+
+try:
+    vectorstore = build_vectorstore(full_text)
+except Exception as e:
+    st.error(f"❌ Error while building vector store: {e}")
+    st.stop()
+
 retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
 
 llm = ChatGroq(
     model="openai/gpt-oss-20b",
     groq_api_key=GROQ_API_KEY,
-    temperature=0
+    temperature=0,
 )
 
 
 # ==========================================================
-# 10) CHAT SESSION
+# 10) CHAT SESSION + MEMORY
 # ==========================================================
 
 if "chat" not in st.session_state:
     st.session_state.chat = []
 
 
-def learn_memory(q):
+def learn_memory(q: str):
     ql = q.lower()
 
+    # Name extraction (simple heuristic)
     if "my name is" in ql:
-        st.session_state.memory["name"] = ql.split("my name is")[1].strip()
+        st.session_state.memory["name"] = ql.split("my name is", 1)[1].strip().strip(".")
     if "انا اسمي" in ql:
-        st.session_state.memory["name"] = ql.split("انا اسمي")[1].strip()
+        st.session_state.memory["name"] = ql.split("انا اسمي", 1)[1].strip().strip(".")
 
+    # Language preference
     if "arabic" in ql or "عربي" in ql:
         st.session_state.memory["language"] = "arabic"
     if "english" in ql or "انجليزي" in ql:
         st.session_state.memory["language"] = "english"
 
+    # Track topics
     for w in ql.split():
         st.session_state.memory["topics"][w] = st.session_state.memory["topics"].get(w, 0) + 1
 
@@ -288,8 +337,11 @@ for msg in st.session_state.chat:
     if msg.get("sources"):
         with st.expander("📚 Sources"):
             for i, doc in enumerate(msg["sources"], 1):
-                snippet = doc.page_content[:200]
-                st.markdown(f"<span class='source-chip'>Chunk {i}</span> {snippet}", unsafe_allow_html=True)
+                snippet = doc.page_content[:200].replace("\n", " ")
+                st.markdown(
+                    f"<span class='source-chip'>Chunk {i}</span> {snippet}",
+                    unsafe_allow_html=True,
+                )
 
 
 # ==========================================================
@@ -327,10 +379,12 @@ if query:
     answer = result["result"]
     sources = result.get("source_documents", [])
 
-    st.session_state.chat.append({
-        "role": "assistant",
-        "content": answer,
-        "sources": sources
-    })
+    st.session_state.chat.append(
+        {
+            "role": "assistant",
+            "content": answer,
+            "sources": sources,
+        }
+    )
 
     st.rerun()
