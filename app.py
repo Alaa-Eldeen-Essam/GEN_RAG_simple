@@ -3,11 +3,12 @@ import streamlit as st
 import tempfile
 import pdfplumber
 import docx
+import requests
 from dotenv import load_dotenv
 
 from langchain_text_splitters import CharacterTextSplitter
 from langchain_community.vectorstores import FAISS
-from langchain_community.embeddings import HuggingFaceInferenceAPIEmbeddings
+from langchain.embeddings.base import Embeddings
 from langchain_groq import ChatGroq
 from langchain.chains import RetrievalQA
 from langchain_core.prompts import PromptTemplate
@@ -25,7 +26,6 @@ st.set_page_config(
 
 load_dotenv()
 
-# Global UI styling
 st.markdown(
     """
     <style>
@@ -96,7 +96,40 @@ if not HF_API_KEY:
 
 
 # ==========================================================
-# 3) MEMORY
+# 3) CUSTOM HF ROUTER EMBEDDINGS CLASS (NEW API)
+# ==========================================================
+
+class HFRouterEmbeddings(Embeddings):
+
+    def __init__(self, model: str, api_key: str):
+        self.model = model
+        self.api_key = api_key
+        self.url = f"https://router.huggingface.co/hf-inference/embeddings/{model}"
+
+    def embed_query(self, text: str):
+        return self._embed([text])[0]
+
+    def embed_documents(self, texts):
+        return self._embed(texts)
+
+    def _embed(self, texts):
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        payload = {"inputs": texts}
+
+        res = requests.post(self.url, headers=headers, json=payload)
+
+        if res.status_code != 200:
+            st.error(f"HF Router Error: {res.text}")
+            return [[]]
+
+        data = res.json()
+
+        # HF returns: {"embeddings": [[...], [...]]}
+        return data.get("embeddings", [[]])
+
+
+# ==========================================================
+# 4) MEMORY
 # ==========================================================
 
 if "memory" not in st.session_state:
@@ -108,19 +141,20 @@ if "memory" not in st.session_state:
 
 
 # ==========================================================
-# 4) SYSTEM PROMPT
+# 5) SYSTEM PROMPT
 # ==========================================================
 
 BASE_SYSTEM_PROMPT = """
-You are an AI RAG assistant. You ONLY answer using the given document context.
+You are an AI RAG assistant that ONLY answers using the given document context.
 
 MEMORY:
 - User name: {name}
-- Language preference: {lang}
+- Language: {lang}
 - Frequent topics: {topics}
 
-You understand Arabic (including Egyptian dialect) and English.
-If context has no answer → say:
+You fully understand Arabic, Egyptian dialect, and English.
+
+If answer is not found → say:
 "المعلومة مش موجودة في الملفات اللي رفعتها"
 """
 
@@ -131,7 +165,6 @@ PROMPT_TEMPLATE = """
 📚 CONTEXT:
 {context}
 ---------------------
-
 ❓ QUESTION:
 {question}
 
@@ -140,7 +173,7 @@ PROMPT_TEMPLATE = """
 
 
 # ==========================================================
-# 5) FILE PROCESSING HELPERS
+# 6) FILE PROCESSORS
 # ==========================================================
 
 def read_pdf(path):
@@ -168,67 +201,49 @@ def process_files(files):
         elif f.name.endswith(".docx"):
             combined += read_docx(temp)
         elif f.name.endswith(".txt"):
-            combined += open(temp, encoding="utf8").read()
+            combined += open(temp, encoding="utf-8").read()
 
     return combined
 
 
 # ==========================================================
-# 6) VECTORSTORE (HF Inference API Embeddings)
+# 7) VECTORSTORE (FAISS)
 # ==========================================================
 
-@st.cache_resource(show_spinner="🔎 Building FAISS index...")
+@st.cache_resource(show_spinner="🔍 Building embeddings and FAISS index...")
 def build_vectorstore(text):
     splitter = CharacterTextSplitter(chunk_size=300, chunk_overlap=50)
     docs = splitter.create_documents([text])
-    docs = [d for d in docs if d.page_content.strip()]
 
-    # HuggingFace Inference API — CPU Friendly
-    embedder = HuggingFaceInferenceAPIEmbeddings(
-        api_key=HF_API_KEY,
-        model_name="BAAI/bge-small-en-v1.5"
+    embedder = HFRouterEmbeddings(
+        model="intfloat/multilingual-e5-small",
+        api_key=HF_API_KEY
     )
-    test_vec = embedder.embed_query("hello world")
 
-    if not test_vec or len(test_vec) == 0:
-        st.error("❌ HuggingFace API returned no embeddings. Check HF_API_KEY or model availability.")
-        st.stop()
-
-
-    # DEBUG TEST — prevents FAISS crash
-    test_vec = embedder.embed_query("hello world")
-    if not test_vec or len(test_vec) == 0:
-        st.error("❌ HF embeddings failed. Check HF_API_KEY or model permissions.")
+    # Test embed
+    vec = embedder.embed_query("hello world")
+    if not vec or len(vec) < 10:
+        st.error("❌ Embedding failed. Check HF API key.")
         st.stop()
 
     return FAISS.from_documents(docs, embedder)
 
 
-def clean_think(raw):
-    while "<think>" in raw:
-        s = raw.find("<think>")
-        e = raw.find("</think>", s)
-        if e == -1:
-            return raw[:s]
-        raw = raw[:s] + raw[e + 8:]
-    return raw
-
-
 # ==========================================================
-# 7) SIDEBAR
+# 8) SIDEBAR
 # ==========================================================
 
 with st.sidebar:
     st.subheader("📁 Upload Files")
-    uploaded_files = st.file_uploader(
-        "PDF / DOCX / TXT", type=["pdf", "txt", "docx"], accept_multiple_files=True
+    uploaded = st.file_uploader(
+        "Upload PDF, DOCX, TXT", type=["pdf", "txt", "docx"], accept_multiple_files=True
     )
 
     st.write("---")
 
     if st.button("Reset Memory"):
         st.session_state.memory = {"name": None, "language": "arabic_or_english", "topics": {}}
-        st.success("Memory reset!")
+        st.success("Memory reset.")
 
     if st.button("Reset Chat"):
         st.session_state.chat = []
@@ -236,15 +251,14 @@ with st.sidebar:
 
 
 # ==========================================================
-# 8) LOAD & VECTORIZE
+# 9) LOAD & VECTORIZE
 # ==========================================================
 
-if not uploaded_files:
-    st.info("📥 Upload files to start chatting with your knowledge base.")
+if not uploaded:
+    st.info("📥 Upload files to start your RAG chatbot.")
     st.stop()
 
-full_text = process_files(uploaded_files)
-
+full_text = process_files(uploaded)
 vectorstore = build_vectorstore(full_text)
 retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
 
@@ -256,7 +270,7 @@ llm = ChatGroq(
 
 
 # ==========================================================
-# 9) CHAT MEMORY + RENDER
+# 10) CHAT SESSION
 # ==========================================================
 
 if "chat" not in st.session_state:
@@ -265,59 +279,43 @@ if "chat" not in st.session_state:
 
 def learn_memory(q):
     ql = q.lower()
+
     if "my name is" in ql:
         st.session_state.memory["name"] = ql.split("my name is")[1].strip()
     if "انا اسمي" in ql:
         st.session_state.memory["name"] = ql.split("انا اسمي")[1].strip()
 
-    if "arabic" in ql or "عربي" in ql:
+    if any(w in ql for w in ["arabic", "عربي"]):
         st.session_state.memory["language"] = "arabic"
-    if "english" in ql or "انجليزي" in ql:
+    if any(w in ql for w in ["english", "انجليزي"]):
         st.session_state.memory["language"] = "english"
 
-    for word in ql.split():
-        st.session_state.memory["topics"][word] = st.session_state.memory["topics"].get(word, 0) + 1
+    for w in ql.split():
+        st.session_state.memory["topics"][w] = st.session_state.memory["topics"].get(w, 0) + 1
 
 
-# render chat history
+# Render chat
 for msg in st.session_state.chat:
-    with st.chat_message(msg["role"], avatar="🧑" if msg["role"]=="user" else "🤖"):
-        bubble = "bubble-user" if msg["role"]=="user" else "bubble-assistant"
+    with st.chat_message(msg["role"], avatar="🧑" if msg["role"] == "user" else "🤖"):
+        bubble = "bubble-user" if msg["role"] == "user" else "bubble-assistant"
         st.markdown(f"<div class='{bubble}'>{msg['content']}</div>", unsafe_allow_html=True)
 
     if msg.get("sources"):
         with st.expander("📚 Sources"):
             for i, doc in enumerate(msg["sources"], 1):
-                snippet = doc.page_content[:300].replace("\n", " ")
+                snippet = doc.page_content[:200]
                 st.markdown(f"<span class='source-chip'>Chunk {i}</span> {snippet}", unsafe_allow_html=True)
 
 
 # ==========================================================
-# 10) EDIT LAST MESSAGE
+# 11) INPUT → RAG ANSWER
 # ==========================================================
 
-if st.session_state.chat and st.session_state.chat[-1]["role"]=="user":
-    if st.button("✏️ Edit last message"):
-        st.session_state.editing = st.session_state.chat[-1]["content"]
-else:
-    st.session_state.editing = None
-
-if st.session_state.get("editing"):
-    new = st.text_area("Edit your message:", st.session_state.editing)
-    if st.button("Save"):
-        st.session_state.chat[-1]["content"] = new
-        st.session_state.editing = None
-        st.rerun()
-
-
-# ==========================================================
-# 11) ASK QUESTION → RAG ANSWER
-# ==========================================================
-
-query = st.chat_input("Ask anything about your uploaded files...")
+query = st.chat_input("Ask anything about your documents...")
 
 if query:
     learn_memory(query)
+
     st.session_state.chat.append({"role": "user", "content": query})
 
     system_prompt = BASE_SYSTEM_PROMPT.format(
@@ -326,7 +324,7 @@ if query:
         topics=st.session_state.memory["topics"],
     )
 
-    qa_prompt = PromptTemplate(
+    prompt = PromptTemplate(
         template=PROMPT_TEMPLATE,
         input_variables=["context", "question"],
         partial_variables={"system_prompt": system_prompt},
@@ -337,12 +335,11 @@ if query:
         chain_type="stuff",
         retriever=retriever,
         return_source_documents=True,
-        chain_type_kwargs={"prompt": qa_prompt},
+        chain_type_kwargs={"prompt": prompt},
     )
 
     result = qa.invoke({"query": query})
-
-    answer = clean_think(result["result"])
+    answer = result["result"]
     sources = result.get("source_documents", [])
 
     st.session_state.chat.append({
