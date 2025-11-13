@@ -23,5 +23,5 @@ python-docx==1.1.2
 pillow==10.4.0
 
 # Prevent Torch installation (CRITICAL for Streamlit Cloud)
-torch==0.0.0
+torch==2.8.0
 sentence-transformers==0.0.0
