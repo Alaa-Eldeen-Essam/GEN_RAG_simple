@@ -9,11 +9,10 @@ from dotenv import load_dotenv
 
 from langchain_text_splitters import CharacterTextSplitter
 from langchain_community.vectorstores import FAISS
-from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_community.embeddings.huggingface import HuggingFaceEmbeddings
 from langchain_groq import ChatGroq
 from langchain.chains import RetrievalQA
 from langchain_core.prompts import PromptTemplate
-
 
 # ==========================================================
 # 1) STREAMLIT CONFIG + GLOBAL CSS
@@ -25,9 +24,12 @@ st.set_page_config(
     layout="wide",
 )
 
-# Load environment variables from .env if present
+# Load environment variables
 load_dotenv()
 
+# -------------------------------------------
+# Custom CSS
+# -------------------------------------------
 st.markdown(
     """
     <style>
@@ -97,7 +99,6 @@ st.markdown(
 st.markdown("<div class='rag-title'>RAG Knowledge Chat</div>", unsafe_allow_html=True)
 st.markdown("<p style='text-align:center;color:#cbd5e1;'>Answering from your PDF/TXT/DOCX documents with memory, edits, and animations ✨</p>", unsafe_allow_html=True)
 
-
 # ==========================================================
 # 2) BACKEND SETTINGS
 # ==========================================================
@@ -108,14 +109,19 @@ def _get_secret(key: str):
     except Exception:
         return None
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY") or _get_secret("GROQ_API_KEY") or ""
+GROQ_API_KEY = (
+    os.getenv("GROQ_API_KEY")
+    or _get_secret("GROQ_API_KEY")
+    or ""
+)
+
 if not GROQ_API_KEY:
-    st.error("❌ Missing GROQ_API_KEY")
+    st.error("❌ Missing GROQ_API_KEY in .env or Streamlit secrets!")
     st.stop()
 
 os.environ["GROQ_API_KEY"] = GROQ_API_KEY
 
-# ---- Memory Object ----
+# ---- MEMORY OBJECT
 if "memory" not in st.session_state:
     st.session_state.memory = {
         "name": None,
@@ -123,9 +129,8 @@ if "memory" not in st.session_state:
         "topics": {}
     }
 
-
 # ==========================================================
-# 3) SYSTEM PROMPT (with Memory)
+# 3) SYSTEM PROMPT
 # ==========================================================
 
 BASE_SYSTEM_PROMPT = """
@@ -144,7 +149,6 @@ If user repeatedly asks about a topic → you store it.
 If answer is NOT found in context → politely say “المعلومة مش موجودة في الملفات اللي رفعتها”.
 """
 
-
 PROMPT_TEMPLATE = """
 {system_prompt}
 
@@ -159,11 +163,8 @@ PROMPT_TEMPLATE = """
 🧠 Final Answer:
 """
 
-# Note: we create the PromptTemplate per request with partial system_prompt
-
-
 # ==========================================================
-# 4) FILE READING HELPERS
+# 4) FILE HANDLING
 # ==========================================================
 
 def read_pdf(path):
@@ -175,15 +176,12 @@ def read_pdf(path):
                 text += page_text + "\n"
     return text
 
-
 def read_docx_file(path):
     doc = docx.Document(path)
     return "\n".join([p.text for p in doc.paragraphs])
 
-
 def process_files(uploaded_files):
     combined = ""
-
     for file in uploaded_files:
         temp_path = os.path.join(tempfile.gettempdir(), file.name)
         with open(temp_path, "wb") as f:
@@ -201,23 +199,21 @@ def process_files(uploaded_files):
 
     return combined
 
-
 # ==========================================================
-# 5) VECTORSTORE (RAG STORAGE)
+# 5) VECTORSTORE
 # ==========================================================
 
 @st.cache_resource(show_spinner="🔍 Building knowledge index...")
 def build_vectorstore(text: str):
-    if not text or not text.strip():
-        raise ValueError("No extractable text found in uploaded files.")
+    if not text.strip():
+        raise ValueError("No text extracted from files.")
+        
     splitter = CharacterTextSplitter(chunk_size=300, chunk_overlap=50)
     docs = splitter.create_documents([text])
-    docs = [d for d in docs if getattr(d, "page_content", "").strip()]
-    if not docs:
-        raise ValueError("No chunks were created from your files.")
+    docs = [d for d in docs if d.page_content.strip()]
+
     embedder = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
     return FAISS.from_documents(docs, embedder)
-
 
 def clean_think(raw):
     while "<think>" in raw:
@@ -228,9 +224,8 @@ def clean_think(raw):
         raw = raw[:s] + raw[e + 8:]
     return raw
 
-
 # ==========================================================
-# 6) SIDEBAR
+# SIDEBAR
 # ==========================================================
 
 with st.sidebar:
@@ -238,8 +233,6 @@ with st.sidebar:
     uploaded = st.file_uploader("PDF / TXT / DOCX", type=["pdf", "txt", "docx"], accept_multiple_files=True)
 
     st.write("---")
-    st.markdown("### 🧠 Memory Settings")
-
     if st.button("🧹 Reset memory"):
         st.session_state.memory = {"name": None, "language": "arabic_or_english", "topics": {}}
         st.success("Memory cleared.")
@@ -248,21 +241,22 @@ with st.sidebar:
         st.session_state.chat = []
         st.rerun()
 
-
 # ==========================================================
-# 7) LOAD DOCUMENTS → BUILD VECTORSTORE
+# 7) LOAD FILES + BUILD VECTORSTORE
 # ==========================================================
 
 if not uploaded:
-    st.info("📥 Upload files to activate RAG.")
+    st.info("📥 Upload files to activate the RAG system.")
     st.stop()
 
 full_text = process_files(uploaded)
+
 try:
     vectorstore = build_vectorstore(full_text)
-except ValueError as e:
+except Exception as e:
     st.error(str(e))
     st.stop()
+
 retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
 
 llm = ChatGroq(
@@ -271,78 +265,67 @@ llm = ChatGroq(
     temperature=0
 )
 
-
 # ==========================================================
-# 8) CHAT SESSION (with Edit + Memory learning)
+# 8) CHAT SESSION
 # ==========================================================
 
 if "chat" not in st.session_state:
     st.session_state.chat = []
 
-
-def learn_memory(question):
-    """Extract simple memory items from user questions."""
-    q = question.lower()
+def learn_memory(q):
+    q_lower = q.lower()
 
     # Detect name
-    if "my name is" in q:
-        name = q.split("my name is", 1)[-1].replace(".", "").strip()
-        st.session_state.memory["name"] = name
-    elif "انا اسمي" in q:
-        name = q.split("انا اسمي", 1)[-1].replace(".", "").strip()
-        st.session_state.memory["name"] = name
+    if "my name is" in q_lower:
+        st.session_state.memory["name"] = q_lower.split("my name is", 1)[-1].strip()
+    if "انا اسمي" in q_lower:
+        st.session_state.memory["name"] = q_lower.split("انا اسمي", 1)[-1].strip()
 
-    # Detect language preference
-    if any(a in q for a in ["عربي", "arabic"]):
+    # Detect language
+    if "arabi" in q_lower or "عربي" in q_lower:
         st.session_state.memory["language"] = "arabic"
-    if any(a in q for a in ["english", "انجليزي"]):
+    if "english" in q_lower or "انجليزي" in q_lower:
         st.session_state.memory["language"] = "english"
 
-    # Detect recurring topics
-    for word in q.split():
+    # Topics
+    for word in q_lower.split():
         st.session_state.memory["topics"][word] = st.session_state.memory["topics"].get(word, 0) + 1
 
+for msg in st.session_state.chat:
+    with st.chat_message(msg["role"], avatar="🧑" if msg["role"]=="user" else "🤖"):
+        st.markdown(f"<div class='bubble-{msg['role']}'>{msg['content']}</div>", unsafe_allow_html=True)
 
-# ---- Rendering chat history ----
-for item in st.session_state.chat:
-    with st.chat_message(item["role"], avatar="🧑" if item["role"] == "user" else "🤖"):
-        st.markdown(f"<div class='bubble-{item['role']}'>{item['content']}</div>", unsafe_allow_html=True)
-
-    if item["role"] == "assistant" and item.get("sources"):
+    if msg["role"]=="assistant" and msg.get("sources"):
         with st.expander("📚 Source chunks"):
-            for i, doc in enumerate(item["sources"], 1):
-                snippet = doc.page_content[:300].replace("\n", " ")
-                st.markdown(f"<span class='source-chip'>Chunk {i}</span> {snippet}", unsafe_allow_html=True)
-
+            for i, doc in enumerate(msg["sources"], 1):
+                snip = doc.page_content[:300].replace("\n", " ")
+                st.markdown(f"<span class='source-chip'>Chunk {i}</span> {snip}", unsafe_allow_html=True)
 
 # ==========================================================
-# 9) EDIT LAST MESSAGE FEATURE
+# 9) EDIT LAST MESSAGE
 # ==========================================================
 
 if st.session_state.chat and st.session_state.chat[-1]["role"] == "user":
     if st.button("✏️ Edit last message"):
         st.session_state.edit_text = st.session_state.chat[-1]["content"]
-else:
-    st.session_state.edit_text = None
 
-if "edit_text" in st.session_state and st.session_state.edit_text:
-    new_text = st.text_area("Edit your message:", value=st.session_state.edit_text)
+if "edit_text" in st.session_state:
+    new = st.text_area("Edit your message:", st.session_state.edit_text)
     if st.button("Save edit"):
-        st.session_state.chat[-1]["content"] = new_text
+        st.session_state.chat[-1]["content"] = new
         st.session_state.edit_text = None
-        st.experimental_rerun()
-
+        st.rerun()
 
 # ==========================================================
-# 10) USER INPUT → RAG ANSWER
+# 10) USER INPUT → RAG
 # ==========================================================
 
-query = st.chat_input("Ask your question...")
+user_input = st.chat_input("Ask your question...")
 
-if query:
-    learn_memory(query)
+if user_input:
+    learn_memory(user_input)
 
-    st.session_state.chat.append({"role": "user", "content": query})
+    st.session_state.chat.append({"role": "user", "content": user_input})
 
     system_prompt = BASE_SYSTEM_PROMPT.format(
         name=st.session_state.memory["name"],
@@ -352,7 +335,7 @@ if query:
 
     with st.chat_message("assistant", avatar="🤖"):
         with st.spinner("🔎 Thinking..."):
-            # Build a prompt that includes the dynamic system_prompt for this turn
+
             qa_prompt = PromptTemplate(
                 template=PROMPT_TEMPLATE,
                 input_variables=["context", "question"],
@@ -367,7 +350,7 @@ if query:
                 chain_type_kwargs={"prompt": qa_prompt},
             )
 
-            response = qa.invoke({"query": query})
+            response = qa.invoke({"query": user_input})
 
         answer = clean_think(response["result"])
         sources = response["source_documents"]
@@ -377,8 +360,11 @@ if query:
         if sources:
             with st.expander("📚 Source chunks used"):
                 for i, doc in enumerate(sources, 1):
-                    snippet = doc.page_content[:300].replace("\n", " ")
-                    st.markdown(f"<span class='source-chip'>Chunk {i}</span> {snippet}",
-                                unsafe_allow_html=True)
+                    snip = doc.page_content[:300].replace("\n", " ")
+                    st.markdown(f"<span class='source-chip'>Chunk {i}</span> {snip}", unsafe_allow_html=True)
 
-    st.session_state.chat.append({"role": "assistant", "content": answer, "sources": sources})
+    st.session_state.chat.append({
+        "role": "assistant",
+        "content": answer,
+        "sources": sources
+    })
