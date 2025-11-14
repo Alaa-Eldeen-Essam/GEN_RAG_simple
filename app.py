@@ -1,6 +1,7 @@
 import os
 from io import BytesIO
 from typing import List, Dict, Any, Optional
+import base64
 
 import numpy as np
 import streamlit as st
@@ -9,123 +10,148 @@ from groq import Groq
 from pypdf import PdfReader
 from sentence_transformers import SentenceTransformer
 
-# =====================================
-# 1) GLOBAL CONFIG
-# =====================================
 
+# =========================================================
+# 🔧 CONFIG
+# =========================================================
 st.set_page_config(
     page_title="RAG AI Assistant",
-    page_icon="✨",
+    page_icon="🤖",
     layout="wide",
-)
-
-# =====================================
-# Custom UI Styling
-# =====================================
-
-st.markdown(
-    """
-    <style>
-    
-    /* Hide Streamlit footer / menu */
-    #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
-
-    body {
-        background: #f6f7fb;
-    }
-
-    /* Hero Section */
-    .hero-title {
-        font-size: 48px;
-        font-weight: 900;
-        text-align: center;
-        background: linear-gradient(90deg, #6a5af9, #ff4d94);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin-bottom: -10px;
-    }
-    .hero-subtitle {
-        text-align: center;
-        color: #525252;
-        font-size: 20px;
-        margin-bottom: 30px;
-    }
-
-    /* Chat bubble styling */
-    .chat-bubble-user {
-        background: #6a5af9;
-        padding: 15px 18px;
-        border-radius: 18px;
-        color: white;
-        margin: 8px 0;
-        max-width: 78%;
-        float: right;
-        box-shadow: 0px 4px 14px rgba(0,0,0,0.1);
-    }
-
-    .chat-bubble-assistant {
-        background: white;
-        padding: 15px 18px;
-        border-radius: 18px;
-        color: #333;
-        margin: 8px 0;
-        max-width: 78%;
-        float: left;
-        border: 1px solid #e5e5e5;
-        box-shadow: 0px 4px 12px rgba(0,0,0,0.04);
-    }
-
-    /* Chat container */
-    .chat-container {
-        height: 58vh;
-        overflow-y: auto;
-        padding: 20px;
-        border-radius: 20px;
-        background: #ffffff80;
-        backdrop-filter: blur(8px);
-        border: 1px solid #eaeaea;
-    }
-
-    /* Input box floating */
-    .floating-input {
-        width: 100%;
-        position: fixed;
-        bottom: 20px;
-        left: 50%;
-        transform: translateX(-50%);
-    }
-
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-# =====================================
-# SYSTEM & MODEL CONFIG
-# =====================================
-
-BASE_SYSTEM_PROMPT = (
-    "You are a helpful AI assistant. "
-    "Use the provided PDF context when relevant. If unsure, say you don’t know. "
-    "Be clear, structured, and concise."
 )
 
 GROQ_MODEL_NAME = "llama-3.3-70b-versatile"
 EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 DATA_FOLDER = "data"
 
-GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
+BASE_SYSTEM_PROMPT = (
+    "You are a helpful AI assistant. Use PDF context if useful. "
+    "If unsure, say you don't know. Be clear and concise."
+)
 
+# Load API Key
+GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
 if not GROQ_API_KEY:
-    st.error("🚨 Missing GROQ_API_KEY in Streamlit Secrets.")
+    st.error("🚨 Missing GROQ_API_KEY in secrets.")
     st.stop()
 
 groq_client = Groq(api_key=GROQ_API_KEY)
 
-# =====================================
-# Load embedding model once
-# =====================================
+
+# =========================================================
+# 🌗 THEME TOGGLE
+# =========================================================
+if "theme" not in st.session_state:
+    st.session_state.theme = "light"
+
+theme = st.session_state.theme
+
+
+def toggle_theme():
+    st.session_state.theme = "dark" if st.session_state.theme == "light" else "light"
+    st.rerun()
+
+
+theme_button_label = "🌙 Dark Mode" if theme == "light" else "☀️ Light Mode"
+st.sidebar.button(theme_button_label, on_click=toggle_theme)
+
+
+# =========================================================
+# 🎨 DYNAMIC CSS (depends on theme)
+# =========================================================
+
+LIGHT_COLORS = {
+    "background": "#f5f6fa",
+    "chat_user": "#6a5af9",
+    "chat_assistant": "linear-gradient(135deg, #ff9a8b, #ff6a88, #ff99ac)",
+    "text": "#222",
+}
+
+DARK_COLORS = {
+    "background": "#0e1117",
+    "chat_user": "#4b39ef",
+    "chat_assistant": "linear-gradient(135deg, #7a1fa2, #c2185b)",
+    "text": "#f5f5f5",
+}
+
+COL = DARK_COLORS if theme == "dark" else LIGHT_COLORS
+
+st.markdown(
+    f"""
+    <style>
+    body {{
+        background: {COL['background']} !important;
+        color: {COL['text']} !important;
+    }}
+
+    .chat-message {{
+        margin-bottom: 25px;
+        display: flex;
+        gap: 15px;
+        align-items: flex-start;
+    }}
+
+    .avatar {{
+        width: 42px;
+        height: 42px;
+        border-radius: 50%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 22px;
+        background: #ffffff22;
+    }}
+
+    .bubble-user {{
+        max-width: 70%;
+        padding: 14px 18px;
+        background: {COL['chat_user']};
+        color: white;
+        border-radius: 18px 18px 4px 18px;
+        box-shadow: 0 3px 12px #00000020;
+    }}
+
+    .bubble-assistant {{
+        max-width: 70%;
+        padding: 14px 18px;
+        background: {COL['chat_assistant']};
+        color: white;
+        border-radius: 18px 18px 18px 4px;
+        box-shadow: 0 3px 12px #00000030;
+    }}
+
+    /* Typing animation */
+    .typing {{
+        width: 45px;
+        height: 20px;
+        display: flex;
+        justify-content: space-between;
+    }}
+
+    .typing span {{
+        width: 8px;
+        height: 8px;
+        background: #ffffffaa;
+        border-radius: 50%;
+        animation: bounce 1.3s infinite;
+    }}
+
+    @keyframes bounce {{
+        0%, 80%, 100% {{ transform: scale(0); }}
+        40% {{ transform: scale(1); }}
+    }}
+
+    .typing span:nth-child(2) {{ animation-delay: .2s; }}
+    .typing span:nth-child(3) {{ animation-delay: .4s; }}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# =========================================================
+# 🚀 Load Embeddings
+# =========================================================
 
 @st.cache_resource(show_spinner=True)
 def load_embeddings():
@@ -133,14 +159,10 @@ def load_embeddings():
 
 embedding_model = load_embeddings()
 
-# =====================================
-# Helper functions
-# =====================================
 
-def estimate_tokens(text):
-    return len(text.split())
-
-
+# =========================================================
+# 🔧 Utility Functions
+# =========================================================
 def clean_think(raw):
     while True:
         s = raw.find("<think>")
@@ -149,21 +171,20 @@ def clean_think(raw):
         e = raw.find("</think>", s)
         if e == -1:
             return raw[:s]
-        raw = raw[:s] + raw[e + len("</think>") :]
+        raw = raw[:s] + raw[e + 8:]
 
 
 def split_text(text, size=800, overlap=200):
-    chunks = []
-    start = 0
     text = text.replace("\r", "").replace("\n", " ")
+    out = []
+    start = 0
     while start < len(text):
-        end = min(start + size, len(text))
-        chunks.append(text[start:end])
+        out.append(text[start:start + size])
         start += size - overlap
-    return chunks
+    return out
 
 
-def load_pdf(path, src):
+def parse_pdf_from_path(path, src):
     docs = []
     try:
         reader = PdfReader(path)
@@ -175,7 +196,7 @@ def load_pdf(path, src):
         if not text:
             continue
         for chunk in split_text(text):
-            docs.append({"text": chunk, "source": f"{src} - page {i}"})
+            docs.append({"text": chunk, "source": f"{src} - p{i}"})
     return docs
 
 
@@ -185,163 +206,234 @@ def load_pdfs_from_dir(folder):
         return docs
     for f in os.listdir(folder):
         if f.lower().endswith(".pdf"):
-            docs.extend(load_pdf(os.path.join(folder, f), f"data/{f}"))
+            docs += parse_pdf_from_path(os.path.join(folder, f), f"data/{f}")
     return docs
 
 
 def load_uploaded(files):
     docs = []
-    for up in files:
+    for f in files:
         try:
-            reader = PdfReader(BytesIO(up.read()))
+            reader = PdfReader(BytesIO(f.read()))
         except:
             continue
+
         for i, page in enumerate(reader.pages, 1):
             text = (page.extract_text() or "").strip()
             for chunk in split_text(text):
-                docs.append({"text": chunk, "source": f"upload/{up.name} - page {i}"})
+                docs.append({"text": chunk, "source": f"upload/{f.name} - p{i}"})
     return docs
 
 
-def build_index(docs):
+def build_faiss(docs):
     if not docs:
         return None, [], []
+
     texts = [d["text"] for d in docs]
     meta = [{"source": d["source"]} for d in docs]
-    enc = embedding_model.encode(texts, normalize_embeddings=True)
-    enc = np.asarray(enc, dtype="float32")
-    idx = faiss.IndexFlatIP(enc.shape[1])
-    idx.add(enc)
+
+    emb = embedding_model.encode(texts, normalize_embeddings=True)
+    emb = np.asarray(emb, dtype="float32")
+
+    idx = faiss.IndexFlatIP(emb.shape[1])
+    idx.add(emb)
+
     return idx, texts, meta
 
 
-# =====================================
-# Index building (cached in session)
-# =====================================
+# =========================================================
+# 🧠 Build Vector Index (cached)
+# =========================================================
 
 def ensure_index(uploaded):
-    uploaded_tag = [(f.name, f.size) for f in uploaded]
+    files_tag = [(f.name, f.size) for f in uploaded]
     prev = st.session_state.get("file_ids")
 
-    if "index" not in st.session_state or uploaded_tag != prev:
-        with st.spinner("🔍 Building vector index..."):
+    if "faiss" not in st.session_state or files_tag != prev:
+        with st.spinner("Building embeddings..."):
             docs = load_pdfs_from_dir(DATA_FOLDER)
             docs += load_uploaded(uploaded)
-            idx, texts, meta = build_index(docs)
-            st.session_state.index = idx
+
+            idx, texts, meta = build_faiss(docs)
+
+            st.session_state.faiss = idx
             st.session_state.texts = texts
             st.session_state.meta = meta
-            st.session_state.file_ids = uploaded_tag
+            st.session_state.file_ids = files_tag
 
 
 def search(query, k=4):
-    idx = st.session_state.get("index")
-    texts = st.session_state.get("texts", [])
+    idx = st.session_state.get("faiss")
+    txt = st.session_state.get("texts", [])
     meta = st.session_state.get("meta", [])
+
     if idx is None:
         return []
+
     q = embedding_model.encode([query], normalize_embeddings=True)
     q = np.asarray(q, dtype="float32")
-    dists, ids = idx.search(q, min(k, len(texts)))
+
+    d, i = idx.search(q, min(k, len(txt)))
     results = []
-    for score, i in zip(dists[0], ids[0]):
-        if 0 <= i < len(texts):
-            results.append({"text": texts[i], "source": meta[i]["source"], "score": float(score)})
+
+    for score, idx in zip(d[0], i[0]):
+        if 0 <= idx < len(txt):
+            results.append(
+                {
+                    "text": txt[idx],
+                    "source": meta[idx]["source"],
+                    "score": float(score),
+                }
+            )
     return results
 
 
-def build_messages(query, chunks):
+def build_messages(user_input, chunks):
     msgs = [{"role": "system", "content": BASE_SYSTEM_PROMPT}]
     if chunks:
-        context = "\n\n---\n\n".join(c["text"] for c in chunks)
-        msgs.append({"role": "system", "content": f"Relevant PDF context:\n{context}"})
+        joined = "\n\n---\n\n".join(c["text"] for c in chunks)
+        msgs.append({"role": "system", "content": f"PDF Context:\n{joined}"})
+
     for m in st.session_state.history:
         msgs.append(m)
+
     return msgs
 
 
-# =====================================
-# UI – HERO SECTION
-# =====================================
-
-st.markdown("<h1 class='hero-title'>✨ RAG AI Assistant</h1>", unsafe_allow_html=True)
-st.markdown("<p class='hero-subtitle'>Chat intelligently with your PDFs using Groq + HuggingFace embeddings</p>", unsafe_allow_html=True)
-
-# =====================================
-# Sidebar UI
-# =====================================
-
-st.sidebar.title("📂 Documents & Settings")
+# =========================================================
+# 📘 Sidebar Document Preview
+# =========================================================
+st.sidebar.subheader("📄 Document Preview")
 
 uploaded_files = st.sidebar.file_uploader(
     "Upload PDFs",
     type=["pdf"],
     accept_multiple_files=True,
-    help="Add additional PDFs for retrieval."
 )
 
 ensure_index(uploaded_files)
 
-# Indexed info
-st.sidebar.info(f"📄 Chunks indexed: **{len(st.session_state.get('texts', []))}**")
 
-if st.sidebar.button("Reset Chat"):
-    st.session_state.history = []
-    st.rerun()
+def pdf_to_images(file_bytes):
+    """Return base64-encoded PNG previews."""
+    try:
+        import fitz  # PyMuPDF
+    except:
+        st.warning("Install PyMuPDF for thumbnails.")
+        return []
 
-# =====================================
-# Chat container
-# =====================================
+    doc = fitz.open(stream=file_bytes, filetype="pdf")
+    thumbs = []
+    for page in doc:
+        pix = page.get_pixmap(matrix=fitz.Matrix(0.4, 0.4))
+        img_bytes = pix.tobytes("png")
+        b64 = base64.b64encode(img_bytes).decode()
+        thumbs.append(b64)
+    return thumbs
+
+
+# Preview PDFs
+if uploaded_files:
+    for uf in uploaded_files:
+        st.sidebar.write(f"**{uf.name}**")
+        thumbs = pdf_to_images(uf.read())
+        for img_b64 in thumbs[:4]:
+            st.sidebar.image(f"data:image/png;base64,{img_b64}", use_container_width=True)
+        st.sidebar.markdown("---")
+
+
+# =========================================================
+# 💬 CHAT UI
+# =========================================================
+
+st.markdown(
+    "<h1 style='text-align:center; margin-top:-20px;'>🤖 RAG AI Assistant</h1>",
+    unsafe_allow_html=True,
+)
 
 if "history" not in st.session_state:
     st.session_state.history = []
 
-st.markdown("<div class='chat-container'>", unsafe_allow_html=True)
-
-# show messages
+# Display history
 for msg in st.session_state.history:
-    bubble_class = "chat-bubble-user" if msg["role"] == "user" else "chat-bubble-assistant"
-    st.markdown(f"<div class='{bubble_class}'>{msg['content']}</div>", unsafe_allow_html=True)
+    avatar = "😎" if msg["role"] == "user" else "🤖"
+    bubble = "bubble-user" if msg["role"] == "user" else "bubble-assistant"
 
-st.markdown("</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"""
+        <div class="chat-message">
+            <div class="avatar">{avatar}</div>
+            <div class="{bubble}">{msg['content']}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
-# =====================================
-# Input Box
-# =====================================
+# =========================================================
+# 📝 User Input
+# =========================================================
 
-user_input = st.chat_input("Type a message...")
+user_input = st.chat_input("Type your message here...")
 
 if user_input:
-    # save user msg
+    # Save user message
     st.session_state.history.append({"role": "user", "content": user_input})
 
-    # retrieve
+    # Retrieve context
     chunks = search(user_input)
 
-    # prepare messages
+    # Build LLM input
     msgs = build_messages(user_input, chunks)
 
-    # stream reply
-    with st.chat_message("assistant"):
-        placeholder = st.empty()
-        raw = ""
-        try:
-            stream = groq_client.chat.completions.create(
-                model=GROQ_MODEL_NAME,
-                messages=msgs,
-                max_tokens=800,
-                temperature=0.2,
-                stream=True,
-            )
-            for chunk in stream:
-                delta = chunk.choices[0].delta
-                if delta and delta.content:
-                    raw += delta.content
-                    placeholder.markdown(clean_think(raw))
-        except Exception as e:
-            raw = f"⚠️ Error: {e}"
-            placeholder.markdown(raw)
+    # Typing animation bubble
+    typing_placeholder = st.empty()
+    typing_placeholder.markdown(
+        """
+        <div class="chat-message">
+            <div class="avatar">🤖</div>
+            <div class="bubble-assistant">
+                <div class="typing">
+                    <span></span><span></span><span></span>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    st.session_state.history.append({"role": "assistant", "content": clean_think(raw)})
+    # Stream reply
+    final = ""
+    try:
+        stream = groq_client.chat.completions.create(
+            model=GROQ_MODEL_NAME,
+            messages=msgs,
+            max_tokens=800,
+            temperature=0.2,
+            stream=True,
+        )
+
+        for chunk in stream:
+            delta = chunk.choices[0].delta
+            if delta and delta.content:
+                final += delta.content
+                cleaned = clean_think(final)
+                typing_placeholder.markdown(
+                    f"""
+                    <div class="chat-message">
+                        <div class="avatar">🤖</div>
+                        <div class="bubble-assistant">{cleaned}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+    except Exception as e:
+        final = f"⚠️ Error: {e}"
+
+    # Save assistant response
+    st.session_state.history.append(
+        {"role": "assistant", "content": clean_think(final)}
+    )
+
     st.rerun()
