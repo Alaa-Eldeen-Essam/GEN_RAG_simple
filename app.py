@@ -295,6 +295,38 @@ uploaded_files = st.sidebar.file_uploader(
 )
 
 ensure_index(uploaded_files)
+if num_chunks == 0:
+    st.markdown("""
+    <style>
+    .upload-warning {
+        margin-top: 30px;
+        padding: 25px;
+        text-align: center;
+        border-radius: 16px;
+        background: linear-gradient(135deg, #7a1fa255, #c2185b55);
+        border: 1px solid #c2185b;
+        color: #fff;
+        font-size: 20px;
+        font-weight: 600;
+        animation: fadeIn 1.2s ease, glowPulse 2s infinite ease-in-out;
+    }
+
+    @keyframes fadeIn {
+        from { opacity: 0; transform: translateY(10px); }
+        to   { opacity: 1; transform: translateY(0); }
+    }
+
+    @keyframes glowPulse {
+        0%   { box-shadow: 0 0 4px #c2185b44; }
+        50%  { box-shadow: 0 0 14px #c2185baa; }
+        100% { box-shadow: 0 0 4px #c2185b44; }
+    }
+    </style>
+
+    <div class="upload-warning">
+        📄 Please upload at least one PDF to start chatting with the assistant.
+    </div>
+    """, unsafe_allow_html=True)
 
 st.sidebar.info(f"Indexed chunks: **{len(st.session_state.get('texts', []))}**")
 
@@ -349,7 +381,16 @@ for msg in st.session_state.history:
 # 📝 User Input
 # =========================================================
 
-user_input = st.chat_input("Type your message here...")
+# Disable chat if no chunks exist
+num_chunks = len(st.session_state.get("texts", []))
+
+if num_chunks == 0:
+    user_input = st.chat_input(
+        "Upload PDFs first to start chatting...",
+        disabled=True
+    )
+else:
+    user_input = st.chat_input("Type your message here...")
 
 if user_input:
     st.session_state.history.append({"role": "user", "content": user_input})
