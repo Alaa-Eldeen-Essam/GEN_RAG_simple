@@ -10,437 +10,338 @@ from pypdf import PdfReader
 from sentence_transformers import SentenceTransformer
 
 # =====================================
-# 1) CONFIG & CONSTANTS
+# 1) GLOBAL CONFIG
 # =====================================
 
 st.set_page_config(
-    page_title="RAG Chat over PDFs (Groq + HF)",
-    page_icon="📄",
+    page_title="RAG AI Assistant",
+    page_icon="✨",
     layout="wide",
 )
 
-# Fixed system prompt – user does NOT edit this
-BASE_SYSTEM_PROMPT = (
-    "You are a helpful AI assistant. "
-    "You answer user questions and you can use the provided context from PDF documents. "
-    "If the context is not relevant or you are not sure, say that you don't know. "
-    "Be accurate and concise."
+# =====================================
+# Custom UI Styling
+# =====================================
+
+st.markdown(
+    """
+    <style>
+    
+    /* Hide Streamlit footer / menu */
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+
+    body {
+        background: #f6f7fb;
+    }
+
+    /* Hero Section */
+    .hero-title {
+        font-size: 48px;
+        font-weight: 900;
+        text-align: center;
+        background: linear-gradient(90deg, #6a5af9, #ff4d94);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        margin-bottom: -10px;
+    }
+    .hero-subtitle {
+        text-align: center;
+        color: #525252;
+        font-size: 20px;
+        margin-bottom: 30px;
+    }
+
+    /* Chat bubble styling */
+    .chat-bubble-user {
+        background: #6a5af9;
+        padding: 15px 18px;
+        border-radius: 18px;
+        color: white;
+        margin: 8px 0;
+        max-width: 78%;
+        float: right;
+        box-shadow: 0px 4px 14px rgba(0,0,0,0.1);
+    }
+
+    .chat-bubble-assistant {
+        background: white;
+        padding: 15px 18px;
+        border-radius: 18px;
+        color: #333;
+        margin: 8px 0;
+        max-width: 78%;
+        float: left;
+        border: 1px solid #e5e5e5;
+        box-shadow: 0px 4px 12px rgba(0,0,0,0.04);
+    }
+
+    /* Chat container */
+    .chat-container {
+        height: 58vh;
+        overflow-y: auto;
+        padding: 20px;
+        border-radius: 20px;
+        background: #ffffff80;
+        backdrop-filter: blur(8px);
+        border: 1px solid #eaeaea;
+    }
+
+    /* Input box floating */
+    .floating-input {
+        width: 100%;
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+    }
+
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
-# Groq model name (you can change to another Groq chat model if you like)
+# =====================================
+# SYSTEM & MODEL CONFIG
+# =====================================
+
+BASE_SYSTEM_PROMPT = (
+    "You are a helpful AI assistant. "
+    "Use the provided PDF context when relevant. If unsure, say you don’t know. "
+    "Be clear, structured, and concise."
+)
+
 GROQ_MODEL_NAME = "llama-3.3-70b-versatile"
-
-# Hugging Face embedding model
 EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
-
-# Folder for pre-existing PDFs
 DATA_FOLDER = "data"
 
-
-# =====================================
-# 2) SECRETS & CLIENTS
-# =====================================
-
-GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", os.getenv("GROQ_API_KEY", ""))
+GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
 
 if not GROQ_API_KEY:
-    st.error(
-        "❌ Missing GROQ_API_KEY. "
-        "Set it in Streamlit Secrets (or as an environment variable) before running."
-    )
+    st.error("🚨 Missing GROQ_API_KEY in Streamlit Secrets.")
     st.stop()
 
 groq_client = Groq(api_key=GROQ_API_KEY)
 
+# =====================================
+# Load embedding model once
+# =====================================
 
 @st.cache_resource(show_spinner=True)
-def load_embedding_model() -> SentenceTransformer:
-    """Load the HF embedding model once per session."""
+def load_embeddings():
     return SentenceTransformer(EMBED_MODEL_NAME)
 
-
-embedding_model = load_embedding_model()
-
+embedding_model = load_embeddings()
 
 # =====================================
-# 3) SMALL HELPERS
+# Helper functions
 # =====================================
 
-def estimate_tokens(text: str) -> int:
-    """Very rough token estimate for display (word-count based)."""
-    if not text:
-        return 0
+def estimate_tokens(text):
     return len(text.split())
 
 
-def clean_think(raw: str) -> str:
-    """
-    Remove <think> ... </think> blocks safely (for models that use them).
-    Groq models generally don't emit these, but it's harmless to keep.
-    """
+def clean_think(raw):
     while True:
-        start = raw.find("<think>")
-        if start == -1:
+        s = raw.find("<think>")
+        if s == -1:
             return raw
-
-        end = raw.find("</think>", start)
-        if end == -1:
-            return raw[:start]
-
-        raw = raw[:start] + raw[end + len("</think>") :]
+        e = raw.find("</think>", s)
+        if e == -1:
+            return raw[:s]
+        raw = raw[:s] + raw[e + len("</think>") :]
 
 
-def split_text(text: str, chunk_size: int = 800, overlap: int = 200) -> List[str]:
-    """Simple character-based chunking with overlap."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    chunks: List[str] = []
+def split_text(text, size=800, overlap=200):
+    chunks = []
     start = 0
-    length = len(text)
-
-    while start < length:
-        end = min(start + chunk_size, length)
-        chunk = text[start:end].strip()
-        if chunk:
-            chunks.append(chunk)
-        start += chunk_size - overlap
-
+    text = text.replace("\r", "").replace("\n", " ")
+    while start < len(text):
+        end = min(start + size, len(text))
+        chunks.append(text[start:end])
+        start += size - overlap
     return chunks
 
 
-def load_pdf_from_path(path: str, label_prefix: str) -> List[Dict[str, Any]]:
-    """Load and chunk a single PDF from disk."""
-    docs: List[Dict[str, Any]] = []
+def load_pdf(path, src):
+    docs = []
     try:
         reader = PdfReader(path)
-    except Exception as e:
-        st.warning(f"⚠️ Could not read PDF '{path}': {e}")
+    except:
         return docs
 
-    for page_num, page in enumerate(reader.pages, start=1):
-        try:
-            text = page.extract_text() or ""
-        except Exception:
-            text = ""
-        text = text.strip()
+    for i, page in enumerate(reader.pages, 1):
+        text = (page.extract_text() or "").strip()
         if not text:
             continue
-
         for chunk in split_text(text):
-            docs.append(
-                {
-                    "text": chunk,
-                    "source": f"{label_prefix}{os.path.basename(path)} - page {page_num}",
-                }
-            )
+            docs.append({"text": chunk, "source": f"{src} - page {i}"})
     return docs
 
 
-def load_pdfs_from_dir(folder_path: str) -> List[Dict[str, Any]]:
-    """Load & chunk all PDFs from a local folder."""
-    docs: List[Dict[str, Any]] = []
-    if not os.path.isdir(folder_path):
+def load_pdfs_from_dir(folder):
+    docs = []
+    if not os.path.isdir(folder):
         return docs
-
-    for filename in os.listdir(folder_path):
-        if filename.lower().endswith(".pdf"):
-            full_path = os.path.join(folder_path, filename)
-            docs.extend(load_pdf_from_path(full_path, label_prefix="data/"))
+    for f in os.listdir(folder):
+        if f.lower().endswith(".pdf"):
+            docs.extend(load_pdf(os.path.join(folder, f), f"data/{f}"))
     return docs
 
 
-def load_pdfs_from_uploaded(uploaded_files: List["st.runtime.uploaded_file_manager.UploadedFile"]) -> List[Dict[str, Any]]:
-    """Load & chunk uploaded PDFs."""
-    docs: List[Dict[str, Any]] = []
-    for up in uploaded_files:
+def load_uploaded(files):
+    docs = []
+    for up in files:
         try:
-            file_bytes = up.read()
-            reader = PdfReader(BytesIO(file_bytes))
-        except Exception as e:
-            st.warning(f"⚠️ Could not read uploaded PDF '{up.name}': {e}")
+            reader = PdfReader(BytesIO(up.read()))
+        except:
             continue
-
-        for page_num, page in enumerate(reader.pages, start=1):
-            try:
-                text = page.extract_text() or ""
-            except Exception:
-                text = ""
-            text = text.strip()
-            if not text:
-                continue
-
+        for i, page in enumerate(reader.pages, 1):
+            text = (page.extract_text() or "").strip()
             for chunk in split_text(text):
-                docs.append(
-                    {
-                        "text": chunk,
-                        "source": f"upload/{up.name} - page {page_num}",
-                    }
-                )
+                docs.append({"text": chunk, "source": f"upload/{up.name} - page {i}"})
     return docs
 
 
-def build_faiss_index(docs: List[Dict[str, Any]]):
-    """Build a FAISS index + metadata from a list of doc dicts."""
+def build_index(docs):
     if not docs:
         return None, [], []
-
     texts = [d["text"] for d in docs]
-    metadatas = [{"source": d["source"]} for d in docs]
-
-    embeddings = embedding_model.encode(
-        texts,
-        show_progress_bar=True,
-        normalize_embeddings=True,
-    )
-    embeddings = np.asarray(embeddings, dtype="float32")
-    dim = embeddings.shape[1]
-
-    index = faiss.IndexFlatIP(dim)
-    index.add(embeddings)
-
-    return index, texts, metadatas
+    meta = [{"source": d["source"]} for d in docs]
+    enc = embedding_model.encode(texts, normalize_embeddings=True)
+    enc = np.asarray(enc, dtype="float32")
+    idx = faiss.IndexFlatIP(enc.shape[1])
+    idx.add(enc)
+    return idx, texts, meta
 
 
-def ensure_rag_index(uploaded_files: Optional[List["st.runtime.uploaded_file_manager.UploadedFile"]] = None):
-    """
-    Build / rebuild the FAISS index when:
-    - First run
-    - Uploaded PDFs changed (names + sizes)
-    """
-    uploaded_files = uploaded_files or []
+# =====================================
+# Index building (cached in session)
+# =====================================
 
-    # Represent uploads by (name, size) so we can detect changes
-    uploaded_id = [(f.name, f.size) for f in uploaded_files]
-    prev_uploaded_id = st.session_state.get("uploaded_file_ids")
+def ensure_index(uploaded):
+    uploaded_tag = [(f.name, f.size) for f in uploaded]
+    prev = st.session_state.get("file_ids")
 
-    need_rebuild = False
-    if "faiss_index" not in st.session_state:
-        need_rebuild = True
-    elif uploaded_id != prev_uploaded_id:
-        need_rebuild = True
-
-    if not need_rebuild:
-        return
-
-    with st.spinner("🔧 Building vector index from PDFs..."):
-        docs: List[Dict[str, Any]] = []
-        # Base PDFs from data/ folder
-        docs.extend(load_pdfs_from_dir(DATA_FOLDER))
-        # Uploaded PDFs
-        if uploaded_files:
-            docs.extend(load_pdfs_from_uploaded(uploaded_files))
-
-        if docs:
-            index, texts, metadatas = build_faiss_index(docs)
-            st.session_state.faiss_index = index
+    if "index" not in st.session_state or uploaded_tag != prev:
+        with st.spinner("🔍 Building vector index..."):
+            docs = load_pdfs_from_dir(DATA_FOLDER)
+            docs += load_uploaded(uploaded)
+            idx, texts, meta = build_index(docs)
+            st.session_state.index = idx
             st.session_state.texts = texts
-            st.session_state.metadatas = metadatas
-            st.session_state.rag_num_chunks = len(texts)
-            st.session_state.rag_num_docs = len(
-                {m["source"].split(" - page")[0] for m in metadatas}
-            )
-        else:
-            st.session_state.faiss_index = None
-            st.session_state.texts = []
-            st.session_state.metadatas = []
-            st.session_state.rag_num_chunks = 0
-            st.session_state.rag_num_docs = 0
-
-        st.session_state.uploaded_file_ids = uploaded_id
+            st.session_state.meta = meta
+            st.session_state.file_ids = uploaded_tag
 
 
-def get_relevant_chunks(query: str, k: int = 4) -> List[Dict[str, Any]]:
-    """Return top-k relevant chunks from FAISS index."""
-    index = st.session_state.get("faiss_index")
-    texts = st.session_state.get("texts") or []
-    metadatas = st.session_state.get("metadatas") or []
-
-    if index is None or not texts:
+def search(query, k=4):
+    idx = st.session_state.get("index")
+    texts = st.session_state.get("texts", [])
+    meta = st.session_state.get("meta", [])
+    if idx is None:
         return []
-
-    k = min(k, len(texts))
-    query_emb = embedding_model.encode(
-        [query],
-        show_progress_bar=False,
-        normalize_embeddings=True,
-    )
-    query_emb = np.asarray(query_emb, dtype="float32")
-
-    distances, indices = index.search(query_emb, k)
-    results: List[Dict[str, Any]] = []
-
-    for score, idx in zip(distances[0], indices[0]):
-        if idx < 0 or idx >= len(texts):
-            continue
-        results.append(
-            {
-                "text": texts[idx],
-                "source": metadatas[idx]["source"],
-                "score": float(score),
-            }
-        )
-
+    q = embedding_model.encode([query], normalize_embeddings=True)
+    q = np.asarray(q, dtype="float32")
+    dists, ids = idx.search(q, min(k, len(texts)))
+    results = []
+    for score, i in zip(dists[0], ids[0]):
+        if 0 <= i < len(texts):
+            results.append({"text": texts[i], "source": meta[i]["source"], "score": float(score)})
     return results
 
 
-def build_llm_messages(user_input: str, retrieved_chunks: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-    """
-    Build messages for Groq LLM: system prompt + (optional) context + chat history.
-    """
-    # Base system message
-    messages: List[Dict[str, str]] = [
-        {"role": "system", "content": BASE_SYSTEM_PROMPT}
-    ]
-
-    # Inject context as a separate system message (only for this turn)
-    if retrieved_chunks:
-        context_block = "\n\n---\n\n".join(c["text"] for c in retrieved_chunks)
-        messages.append(
-            {
-                "role": "system",
-                "content": f"Here is context extracted from PDF documents:\n\n{context_block}",
-            }
-        )
-
-    # Add prior conversation (excluding any stored system messages)
-    for msg in st.session_state.messages:
-        if msg["role"] in ("user", "assistant"):
-            messages.append({"role": msg["role"], "content": msg["content"]})
-
-    # The latest user message is already in st.session_state.messages
-    # so we don't need to append it again.
-
-    return messages
+def build_messages(query, chunks):
+    msgs = [{"role": "system", "content": BASE_SYSTEM_PROMPT}]
+    if chunks:
+        context = "\n\n---\n\n".join(c["text"] for c in chunks)
+        msgs.append({"role": "system", "content": f"Relevant PDF context:\n{context}"})
+    for m in st.session_state.history:
+        msgs.append(m)
+    return msgs
 
 
 # =====================================
-# 4) UI LAYOUT: HEADER & SIDEBAR
+# UI – HERO SECTION
 # =====================================
 
-st.markdown(
-    "<h1 style='text-align:center;'>📚 RAG Chat over PDFs</h1>",
-    unsafe_allow_html=True,
-)
-st.markdown(
-    "<p style='text-align:center;'>Embeddings by Hugging Face · LLM by Groq · Chat over local & uploaded PDFs</p>",
-    unsafe_allow_html=True,
-)
-st.write("---")
+st.markdown("<h1 class='hero-title'>✨ RAG AI Assistant</h1>", unsafe_allow_html=True)
+st.markdown("<p class='hero-subtitle'>Chat intelligently with your PDFs using Groq + HuggingFace embeddings</p>", unsafe_allow_html=True)
 
-# Sidebar
-st.sidebar.title("Settings & Files")
+# =====================================
+# Sidebar UI
+# =====================================
+
+st.sidebar.title("📂 Documents & Settings")
 
 uploaded_files = st.sidebar.file_uploader(
-    "Upload PDF files",
+    "Upload PDFs",
     type=["pdf"],
     accept_multiple_files=True,
-    help="These will be merged with any PDFs found in the `data/` folder.",
+    help="Add additional PDFs for retrieval."
 )
 
-# Build / update vector index
-ensure_rag_index(uploaded_files)
+ensure_index(uploaded_files)
 
-num_docs = st.session_state.get("rag_num_docs", 0)
-num_chunks = st.session_state.get("rag_num_chunks", 0)
+# Indexed info
+st.sidebar.info(f"📄 Chunks indexed: **{len(st.session_state.get('texts', []))}**")
 
-if num_docs:
-    st.sidebar.success(
-        f"Indexed **{num_docs}** PDFs\n\nChunks in index: **{num_chunks}**"
-    )
-else:
-    st.sidebar.info(
-        "No PDFs found yet. Add PDFs to the `data/` folder or upload some here."
-    )
-
-# Reset chat
-if st.sidebar.button("Reset conversation"):
-    st.session_state.messages = []
+if st.sidebar.button("Reset Chat"):
+    st.session_state.history = []
     st.experimental_rerun()
 
-
 # =====================================
-# 5) INIT SESSION STATE
-# =====================================
-
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-# =====================================
-# 6) RENDER CHAT HISTORY
+# Chat container
 # =====================================
 
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
+if "history" not in st.session_state:
+    st.session_state.history = []
+
+st.markdown("<div class='chat-container'>", unsafe_allow_html=True)
+
+# show messages
+for msg in st.session_state.history:
+    bubble_class = "chat-bubble-user" if msg["role"] == "user" else "chat-bubble-assistant"
+    st.markdown(f"<div class='{bubble_class}'>{msg['content']}</div>", unsafe_allow_html=True)
+
+st.markdown("</div>", unsafe_allow_html=True)
 
 
 # =====================================
-# 7) HANDLE NEW USER MESSAGE + RAG + GROQ
+# Input Box
 # =====================================
 
-user_input = st.chat_input("Ask something about your PDFs (or anything)...")
+user_input = st.chat_input("Type a message...")
 
 if user_input:
-    # 1) Store and render user message
-    st.session_state.messages.append({"role": "user", "content": user_input})
-    with st.chat_message("user"):
-        st.markdown(user_input)
+    # save user msg
+    st.session_state.history.append({"role": "user", "content": user_input})
 
-    # 2) Retrieve context from vector index
-    retrieved_chunks = get_relevant_chunks(user_input, k=4)
+    # retrieve
+    chunks = search(user_input)
 
-    # 3) Prepare streaming reply
-    raw_reply = ""
-    visible_reply = ""
-    output_tokens = 0
+    # prepare messages
+    msgs = build_messages(user_input, chunks)
 
+    # stream reply
     with st.chat_message("assistant"):
-        text_placeholder = st.empty()
-        tokens_placeholder = st.empty()
-
-        # We'll display sources after streaming finishes
+        placeholder = st.empty()
+        raw = ""
         try:
-            messages_for_llm = build_llm_messages(user_input, retrieved_chunks)
-
             stream = groq_client.chat.completions.create(
                 model=GROQ_MODEL_NAME,
-                messages=messages_for_llm,
+                messages=msgs,
+                max_tokens=800,
                 temperature=0.2,
-                max_tokens=1024,
                 stream=True,
             )
-
             for chunk in stream:
-                choice = chunk.choices[0]
-                delta = getattr(choice, "delta", None)
-                if not delta or not delta.content:
-                    continue
-
-                raw_reply += delta.content
-                visible_reply = clean_think(raw_reply)
-
-                text_placeholder.markdown(visible_reply)
-                output_tokens = estimate_tokens(visible_reply)
-                tokens_placeholder.caption(
-                    f"Output tokens (approx): {output_tokens}"
-                )
-
+                delta = chunk.choices[0].delta
+                if delta and delta.content:
+                    raw += delta.content
+                    placeholder.markdown(clean_think(raw))
         except Exception as e:
-            visible_reply = f"⚠️ Error from Groq model: {e}"
-            text_placeholder.markdown(visible_reply)
-            output_tokens = estimate_tokens(visible_reply)
-            tokens_placeholder.caption(
-                f"Output tokens (approx): {output_tokens}"
-            )
+            raw = f"⚠️ Error: {e}"
+            placeholder.markdown(raw)
 
-        # 4) Show retrieved sources under the answer (if any)
-        if retrieved_chunks:
-            with st.expander("📎 Retrieved context (top matches)", expanded=False):
-                for i, c in enumerate(retrieved_chunks, start=1):
-                    st.markdown(f"**{i}. {c['source']}**  \nScore: `{c['score']:.3f}`")
-                    st.markdown(c["text"][:700] + ("..." if len(c["text"]) > 700 else ""))
-                    st.markdown("---")
-
-    # 5) Save final assistant reply
-    st.session_state.messages.append(
-        {"role": "assistant", "content": visible_reply}
-    )
+    st.session_state.history.append({"role": "assistant", "content": clean_think(raw)})
+    st.experimental_rerun()
