@@ -21,6 +21,13 @@ python -m venv .venv && source .venv/bin/activate   # or use conda
 pip install -r requirements.txt
 ```
 
+Conda alternative:
+```
+conda create -n gen-iti-rag python=3.10 -y
+conda activate gen-iti-rag
+pip install -r requirements.txt
+```
+
 3) Configure environment
 - Create a `.env` file (or use Streamlit secrets) and set:
 ```
@@ -58,6 +65,28 @@ The app defaults to `openai/gpt-oss-20b`. If your Groq key does not have access,
 - “No extractable text” / empty chunks: Your PDFs might be scanned images. Use OCR or provide text-based files.
 - FAISS/NumPy issues: The requirements pin `numpy<2.0` and a compatible `faiss-cpu`. If you still see errors, reinstall FAISS or ensure your Python version is 3.10.
 
+Environment conflicts (LangChain 1.x):
+- If you previously installed `langchain-classic` or `langgraph-prebuilt`, they target LangChain >=1.0 and can cause solver warnings. If not needed, remove them:
+```
+pip uninstall -y langchain-classic langgraph-prebuilt
+```
+
+Secrets via Streamlit instead of .env:
+- Create `.streamlit/secrets.toml` and add:
+```
+[general]
+GROQ_API_KEY = "your_groq_api_key"
+```
+The app already prefers `GROQ_API_KEY` from environment; secrets are optional.
+
+Add OCR (optional):
+- For scanned PDFs, install OCR tools and wire them in `process_files`:
+```
+pip install pytesseract pdf2image
+# and install Tesseract binary for your OS
+```
+I can add this pipeline on request.
+
 ## Project Structure
 - `app.py` — Streamlit app
 - `requirements.txt` — Pinned dependencies
@@ -66,3 +95,5 @@ The app defaults to `openai/gpt-oss-20b`. If your Groq key does not have access,
 
 ## Notes
 - The embeddings class is imported from `langchain_community.embeddings`. You may see a deprecation warning on newer LangChain versions; the current pins are compatible. To move to `langchain-huggingface`, the whole LangChain stack needs upgrading to >= 0.3.
+
+Caching: The vector index is cached with `st.cache_resource`. If you upload new files and want a rebuild, use the “Reset chat” control or rerun the app.
