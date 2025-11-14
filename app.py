@@ -287,7 +287,7 @@ st.sidebar.info(f"📄 Chunks indexed: **{len(st.session_state.get('texts', []))
 
 if st.sidebar.button("Reset Chat"):
     st.session_state.history = []
-    st.experimental_rerun()
+    st.rerun()
 
 # =====================================
 # Chat container
@@ -344,4 +344,4 @@ if user_input:
             placeholder.markdown(raw)
 
     st.session_state.history.append({"role": "assistant", "content": clean_think(raw)})
-    st.experimental_rerun()
+    st.rerun()
