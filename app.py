@@ -121,7 +121,7 @@ if (
 # Reset button
 if st.sidebar.button("Reset conversation"):
     st.session_state.messages = [{"role": "system", "content": system_prompt}]
-    st.experimental_rerun()
+    st.rerun()
 
 # =========================
 # 6) RENDER CHAT HISTORY
