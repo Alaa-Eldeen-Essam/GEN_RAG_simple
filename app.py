@@ -24,16 +24,17 @@ GROQ_MODEL_NAME = "llama-3.3-70b-versatile"
 EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 DATA_FOLDER = "data"
 
+# 👉 Softer but still strict RAG prompt
 BASE_SYSTEM_PROMPT = (
-    "You are a strict Retrieval-Augmented Generation (RAG) assistant. "
-    "You MUST answer ONLY using the information provided in the retrieved PDF context. "
-    "If the answer is not explicitly contained in the context, respond with EXACTLY: "
-    "\"I don't know\".\n\n"
+    "You are a Retrieval-Augmented Generation (RAG) assistant. "
+    "You MUST base your answers ONLY on the information provided in the retrieved PDF context. "
+    "You are allowed to summarize, paraphrase, and combine information from the context to answer the question.\n\n"
+    "If the context clearly does not contain enough information to answer the question, "
+    "respond with EXACTLY: \"I don't know\".\n\n"
     "You support both Arabic and English equally. "
     "If the user writes in Arabic, respond in Arabic. "
     "If the user writes in English, respond in English."
 )
-
 
 # Load API Key
 GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
@@ -131,7 +132,7 @@ embedding_model = load_embeddings()
 # =========================================================
 # 🔧 Utility Functions
 # =========================================================
-def clean_think(raw):
+def clean_think(raw: str) -> str:
     while True:
         s = raw.find("<think>")
         if s == -1:
@@ -139,10 +140,10 @@ def clean_think(raw):
         e = raw.find("</think>", s)
         if e == -1:
             return raw[:s]
-        raw = raw[:s] + raw[e + 8:]
+        raw = raw[:s] + raw[e + len("</think>"):]
 
 
-def split_text(text, size=800, overlap=200):
+def split_text(text: str, size: int = 800, overlap: int = 200):
     text = text.replace("\r", "").replace("\n", " ")
     out = []
     start = 0
@@ -152,17 +153,17 @@ def split_text(text, size=800, overlap=200):
     return out
 
 
-def parse_pdf_from_path(path, src):
+def parse_pdf_from_path(path: str, src: str):
     docs = []
     try:
         reader = PdfReader(path)
-    except:
+    except Exception:
         return docs
 
     for i, page in enumerate(reader.pages, 1):
         try:
             text = page.extract_text() or ""
-        except:
+        except Exception:
             text = ""
         text = text.strip()
         if not text:
@@ -172,7 +173,7 @@ def parse_pdf_from_path(path, src):
     return docs
 
 
-def load_pdfs_from_dir(folder):
+def load_pdfs_from_dir(folder: str):
     docs = []
     if not os.path.isdir(folder):
         return docs
@@ -187,15 +188,17 @@ def load_uploaded(files):
     for f in files:
         try:
             reader = PdfReader(BytesIO(f.read()))
-        except:
+        except Exception:
             continue
 
         for i, page in enumerate(reader.pages, 1):
             try:
                 text = page.extract_text() or ""
-            except:
+            except Exception:
                 text = ""
             text = text.strip()
+            if not text:
+                continue
             for chunk in split_text(text):
                 docs.append({"text": chunk, "source": f"upload/{f.name} - p{i}"})
     return docs
@@ -237,12 +240,12 @@ def ensure_index(uploaded):
             st.session_state.file_ids = files_tag
 
 
-def search(query, k=4):
+def search(query: str, k: int = 4):
     idx = st.session_state.get("faiss")
     txt = st.session_state.get("texts", [])
     meta = st.session_state.get("meta", [])
 
-    if idx is None:
+    if idx is None or not txt:
         return []
 
     q = embedding_model.encode([query], normalize_embeddings=True)
@@ -251,19 +254,19 @@ def search(query, k=4):
     d, i = idx.search(q, min(k, len(txt)))
     results = []
 
-    for score, idx in zip(d[0], i[0]):
-        if 0 <= idx < len(txt):
+    for score, idx_ in zip(d[0], i[0]):
+        if 0 <= idx_ < len(txt):
             results.append(
                 {
-                    "text": txt[idx],
-                    "source": meta[idx]["source"],
+                    "text": txt[idx_],
+                    "source": meta[idx_]["source"],
                     "score": float(score),
                 }
             )
     return results
 
 
-def build_messages(user_input, chunks):
+def build_messages(user_input: str, chunks):
     msgs = [{"role": "system", "content": BASE_SYSTEM_PROMPT}]
     if chunks:
         joined = "\n\n---\n\n".join(c["text"] for c in chunks)
@@ -280,10 +283,15 @@ def build_messages(user_input, chunks):
 # =========================================================
 st.sidebar.title("📄 Documents & Controls")
 
+# Uploader key so we can fully reset files
+if "uploader_key" not in st.session_state:
+    st.session_state.uploader_key = 0
+
 uploaded_files = st.sidebar.file_uploader(
     "Upload PDFs",
     type=["pdf"],
     accept_multiple_files=True,
+    key=f"uploader_{st.session_state.uploader_key}",
 )
 
 ensure_index(uploaded_files)
@@ -298,8 +306,14 @@ if st.sidebar.button("🧹 Reset Chat"):
 
 # RESET EVERYTHING BUTTON
 if st.sidebar.button("🗑 Reset All (Clear Index + Files)"):
+    # clear RAG-related state
+    for key in ["faiss", "texts", "meta", "file_ids", "history"]:
+        if key in st.session_state:
+            del st.session_state[key]
 
-    st.session_state.clear()
+    # bump uploader key so file_uploader resets
+    st.session_state.uploader_key += 1
+
     st.rerun()
 
 
@@ -341,13 +355,15 @@ if user_input:
     st.session_state.history.append({"role": "user", "content": user_input})
 
     chunks = search(user_input)
-    msgs = build_messages(user_input, chunks)
-    # HARD FILTER — if no relevant results, respond directly
+
+    # HARD FILTER — if no retrieved context at all → always "I don't know"
     if not chunks:
         st.session_state.history.append(
             {"role": "assistant", "content": "I don't know"}
         )
         st.rerun()
+
+    msgs = build_messages(user_input, chunks)
 
     # Typing animation
     typing = st.empty()
