@@ -25,9 +25,15 @@ EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 DATA_FOLDER = "data"
 
 BASE_SYSTEM_PROMPT = (
-    "You are a helpful AI assistant. Use PDF context if useful. "
-    "If unsure, say you don't know. Be clear and concise."
+    "You are a strict Retrieval-Augmented Generation (RAG) assistant. "
+    "You MUST answer ONLY using the information provided in the retrieved PDF context. "
+    "If the answer is not explicitly contained in the context, respond with EXACTLY: "
+    "\"I don't know\".\n\n"
+    "You support both Arabic and English equally. "
+    "If the user writes in Arabic, respond in Arabic. "
+    "If the user writes in English, respond in English."
 )
+
 
 # Load API Key
 GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
@@ -39,59 +45,25 @@ groq_client = Groq(api_key=GROQ_API_KEY)
 
 
 # =========================================================
-# 🌗 THEME TOGGLE
+# 🎨 DARK THEME CSS (ONLY dark mode)
 # =========================================================
-if "theme" not in st.session_state:
-    st.session_state.theme = "light"
-
-theme = st.session_state.theme
-
-
-def toggle_theme():
-    st.session_state.theme = "dark" if st.session_state.theme == "light" else "light"
-    st.rerun()
-
-
-theme_button_label = "🌙 Dark Mode" if theme == "light" else "☀️ Light Mode"
-st.sidebar.button(theme_button_label, on_click=toggle_theme)
-
-
-# =========================================================
-# 🎨 DYNAMIC CSS (depends on theme)
-# =========================================================
-
-LIGHT_COLORS = {
-    "background": "#f5f6fa",
-    "chat_user": "#6a5af9",
-    "chat_assistant": "linear-gradient(135deg, #ff9a8b, #ff6a88, #ff99ac)",
-    "text": "#222",
-}
-
-DARK_COLORS = {
-    "background": "#0e1117",
-    "chat_user": "#4b39ef",
-    "chat_assistant": "linear-gradient(135deg, #7a1fa2, #c2185b)",
-    "text": "#f5f5f5",
-}
-
-COL = DARK_COLORS if theme == "dark" else LIGHT_COLORS
 
 st.markdown(
-    f"""
+    """
     <style>
-    body {{
-        background: {COL['background']} !important;
-        color: {COL['text']} !important;
-    }}
+    body {
+        background: #0e1117 !important;
+        color: #f5f5f5 !important;
+    }
 
-    .chat-message {{
+    .chat-message {
         margin-bottom: 25px;
         display: flex;
         gap: 15px;
         align-items: flex-start;
-    }}
+    }
 
-    .avatar {{
+    .avatar {
         width: 42px;
         height: 42px;
         border-radius: 50%;
@@ -100,49 +72,45 @@ st.markdown(
         justify-content: center;
         font-size: 22px;
         background: #ffffff22;
-    }}
+    }
 
-    .bubble-user {{
+    .bubble-user {
         max-width: 70%;
         padding: 14px 18px;
-        background: {COL['chat_user']};
+        background: #4b39ef;
         color: white;
         border-radius: 18px 18px 4px 18px;
-        box-shadow: 0 3px 12px #00000020;
-    }}
+        box-shadow: 0 3px 12px #00000040;
+    }
 
-    .bubble-assistant {{
+    .bubble-assistant {
         max-width: 70%;
         padding: 14px 18px;
-        background: {COL['chat_assistant']};
+        background: linear-gradient(135deg, #7a1fa2, #c2185b);
         color: white;
         border-radius: 18px 18px 18px 4px;
-        box-shadow: 0 3px 12px #00000030;
-    }}
+        box-shadow: 0 3px 12px #00000050;
+    }
 
-    /* Typing animation */
-    .typing {{
+    .typing {
         width: 45px;
         height: 20px;
         display: flex;
         justify-content: space-between;
-    }}
-
-    .typing span {{
+    }
+    .typing span {
         width: 8px;
         height: 8px;
         background: #ffffffaa;
         border-radius: 50%;
         animation: bounce 1.3s infinite;
-    }}
-
-    @keyframes bounce {{
-        0%, 80%, 100% {{ transform: scale(0); }}
-        40% {{ transform: scale(1); }}
-    }}
-
-    .typing span:nth-child(2) {{ animation-delay: .2s; }}
-    .typing span:nth-child(3) {{ animation-delay: .4s; }}
+    }
+    @keyframes bounce {
+        0%, 80%, 100% { transform: scale(0); }
+        40% { transform: scale(1); }
+    }
+    .typing span:nth-child(2) { animation-delay: .2s; }
+    .typing span:nth-child(3) { animation-delay: .4s; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -150,7 +118,7 @@ st.markdown(
 
 
 # =========================================================
-# 🚀 Load Embeddings
+# 🧠 Load Embeddings
 # =========================================================
 
 @st.cache_resource(show_spinner=True)
@@ -192,7 +160,11 @@ def parse_pdf_from_path(path, src):
         return docs
 
     for i, page in enumerate(reader.pages, 1):
-        text = (page.extract_text() or "").strip()
+        try:
+            text = page.extract_text() or ""
+        except:
+            text = ""
+        text = text.strip()
         if not text:
             continue
         for chunk in split_text(text):
@@ -219,7 +191,11 @@ def load_uploaded(files):
             continue
 
         for i, page in enumerate(reader.pages, 1):
-            text = (page.extract_text() or "").strip()
+            try:
+                text = page.extract_text() or ""
+            except:
+                text = ""
+            text = text.strip()
             for chunk in split_text(text):
                 docs.append({"text": chunk, "source": f"upload/{f.name} - p{i}"})
     return docs
@@ -242,9 +218,8 @@ def build_faiss(docs):
 
 
 # =========================================================
-# 🧠 Build Vector Index (cached)
+# 🧠 Build Vector Index
 # =========================================================
-
 def ensure_index(uploaded):
     files_tag = [(f.name, f.size) for f in uploaded]
     prev = st.session_state.get("file_ids")
@@ -301,9 +276,9 @@ def build_messages(user_input, chunks):
 
 
 # =========================================================
-# 📘 Sidebar Document Preview
+# 📘 Sidebar
 # =========================================================
-st.sidebar.subheader("📄 Document Preview")
+st.sidebar.title("📄 Documents & Controls")
 
 uploaded_files = st.sidebar.file_uploader(
     "Upload PDFs",
@@ -313,37 +288,23 @@ uploaded_files = st.sidebar.file_uploader(
 
 ensure_index(uploaded_files)
 
-
-def pdf_to_images(file_bytes):
-    """Return base64-encoded PNG previews."""
-    try:
-        import fitz  # PyMuPDF
-    except:
-        st.warning("Install PyMuPDF for thumbnails.")
-        return []
-
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
-    thumbs = []
-    for page in doc:
-        pix = page.get_pixmap(matrix=fitz.Matrix(0.4, 0.4))
-        img_bytes = pix.tobytes("png")
-        b64 = base64.b64encode(img_bytes).decode()
-        thumbs.append(b64)
-    return thumbs
+st.sidebar.info(f"Indexed chunks: **{len(st.session_state.get('texts', []))}**")
 
 
-# Preview PDFs
-if uploaded_files:
-    for uf in uploaded_files:
-        st.sidebar.write(f"**{uf.name}**")
-        thumbs = pdf_to_images(uf.read())
-        for img_b64 in thumbs[:4]:
-            st.sidebar.image(f"data:image/png;base64,{img_b64}", use_container_width=True)
-        st.sidebar.markdown("---")
+# RESET CHAT BUTTON
+if st.sidebar.button("🧹 Reset Chat"):
+    st.session_state.history = []
+    st.rerun()
+
+# RESET EVERYTHING BUTTON
+if st.sidebar.button("🗑 Reset All (Clear Index + Files)"):
+
+    st.session_state.clear()
+    st.rerun()
 
 
 # =========================================================
-# 💬 CHAT UI
+# 💬 Chat UI
 # =========================================================
 
 st.markdown(
@@ -354,7 +315,7 @@ st.markdown(
 if "history" not in st.session_state:
     st.session_state.history = []
 
-# Display history
+# Display chat history
 for msg in st.session_state.history:
     avatar = "😎" if msg["role"] == "user" else "🤖"
     bubble = "bubble-user" if msg["role"] == "user" else "bubble-assistant"
@@ -377,32 +338,31 @@ for msg in st.session_state.history:
 user_input = st.chat_input("Type your message here...")
 
 if user_input:
-    # Save user message
     st.session_state.history.append({"role": "user", "content": user_input})
 
-    # Retrieve context
     chunks = search(user_input)
-
-    # Build LLM input
     msgs = build_messages(user_input, chunks)
+    # HARD FILTER — if no relevant results, respond directly
+    if not chunks:
+        st.session_state.history.append(
+            {"role": "assistant", "content": "I don't know"}
+        )
+        st.rerun()
 
-    # Typing animation bubble
-    typing_placeholder = st.empty()
-    typing_placeholder.markdown(
+    # Typing animation
+    typing = st.empty()
+    typing.markdown(
         """
         <div class="chat-message">
             <div class="avatar">🤖</div>
             <div class="bubble-assistant">
-                <div class="typing">
-                    <span></span><span></span><span></span>
-                </div>
+                <div class="typing"><span></span><span></span><span></span></div>
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    # Stream reply
     final = ""
     try:
         stream = groq_client.chat.completions.create(
@@ -418,7 +378,7 @@ if user_input:
             if delta and delta.content:
                 final += delta.content
                 cleaned = clean_think(final)
-                typing_placeholder.markdown(
+                typing.markdown(
                     f"""
                     <div class="chat-message">
                         <div class="avatar">🤖</div>
@@ -431,7 +391,6 @@ if user_input:
     except Exception as e:
         final = f"⚠️ Error: {e}"
 
-    # Save assistant response
     st.session_state.history.append(
         {"role": "assistant", "content": clean_think(final)}
     )
