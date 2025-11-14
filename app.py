@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import List, Tuple
 
 # LangChain / vector & LLM
-from langchain.text_splitter import CharacterTextSplitter
+from langchain_text_splitters import CharacterTextSplitter
 from langchain_community.vectorstores import FAISS
 from langchain.embeddings import HuggingFaceEmbeddings
 from langchain_groq import ChatGroq
