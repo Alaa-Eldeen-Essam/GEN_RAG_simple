@@ -295,6 +295,8 @@ uploaded_files = st.sidebar.file_uploader(
 )
 
 ensure_index(uploaded_files)
+num_chunks = len(st.session_state.get("texts", []))
+
 if num_chunks == 0:
     st.markdown("""
     <style>
@@ -382,7 +384,6 @@ for msg in st.session_state.history:
 # =========================================================
 
 # Disable chat if no chunks exist
-num_chunks = len(st.session_state.get("texts", []))
 
 if num_chunks == 0:
     user_input = st.chat_input(
