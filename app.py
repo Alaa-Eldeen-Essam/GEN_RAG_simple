@@ -395,8 +395,20 @@ else:
 
 if user_input:
     st.session_state.history.append({"role": "user", "content": user_input})
+    # Get previous user question to provide context
+    last_user_msg = ""
+    for m in reversed(st.session_state.history):
+        if m["role"] == "user":
+            last_user_msg = m["content"]
+            break
 
-    chunks = search(user_input)
+    # Reformulate query for retrieval
+    effective_query = user_input
+    if len(user_input.split()) <= 3:  # likely a follow-up like "explain more"
+        effective_query = last_user_msg + " " + user_input
+    
+
+    chunks = search(effective_query, k=4)
 
     # HARD FILTER — if no retrieved context at all → always "I don't know"
     if not chunks:
