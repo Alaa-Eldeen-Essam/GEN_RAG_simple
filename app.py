@@ -1,304 +1,446 @@
-# app.py
 import os
-import glob
-import tempfile
+from io import BytesIO
+from typing import List, Dict, Any, Optional
+
+import numpy as np
 import streamlit as st
-from pathlib import Path
-from typing import List, Tuple
+import faiss
+from groq import Groq
+from pypdf import PdfReader
+from sentence_transformers import SentenceTransformer
 
-# LangChain / vector & LLM
-from langchain_text_splitters import CharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain.embeddings import HuggingFaceEmbeddings
-from langchain_groq import ChatGroq
-from langchain.chains import RetrievalQA
+# =====================================
+# 1) CONFIG & CONSTANTS
+# =====================================
 
-# PDF parsing
-from PyPDF2 import PdfReader
+st.set_page_config(
+    page_title="RAG Chat over PDFs (Groq + HF)",
+    page_icon="📄",
+    layout="wide",
+)
 
-# =========================
-# Streamlit + Secrets setup
-# =========================
+# Fixed system prompt – user does NOT edit this
+BASE_SYSTEM_PROMPT = (
+    "You are a helpful AI assistant. "
+    "You answer user questions and you can use the provided context from PDF documents. "
+    "If the context is not relevant or you are not sure, say that you don't know. "
+    "Be accurate and concise."
+)
 
-st.set_page_config(page_title="RAG PDF Chat (Groq + HuggingFace)", page_icon="🤖", layout="wide")
+# Groq model name (you can change to another Groq chat model if you like)
+GROQ_MODEL_NAME = "llama-3.3-70b-versatile"
 
-# Streamlit Cloud / local secrets
-HUGGINGFACE_API_KEY = st.secrets.get("HUGGINGFACE_API_KEY", os.getenv("HUGGINGFACE_API_KEY", ""))
+# Hugging Face embedding model
+EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+
+# Folder for pre-existing PDFs
+DATA_FOLDER = "data"
+
+
+# =====================================
+# 2) SECRETS & CLIENTS
+# =====================================
+
 GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", os.getenv("GROQ_API_KEY", ""))
 
-if not HUGGINGFACE_API_KEY:
-    st.error("❌ Missing HUGGINGFACE_API_KEY (set Streamlit secret or env var).")
-    st.stop()
-
 if not GROQ_API_KEY:
-    st.error("❌ Missing GROQ_API_KEY (set Streamlit secret or env var).")
+    st.error(
+        "❌ Missing GROQ_API_KEY. "
+        "Set it in Streamlit Secrets (or as an environment variable) before running."
+    )
     st.stop()
 
-# Make available to HuggingFace libs that read HF tokens
-os.environ["HUGGINGFACEHUB_API_TOKEN"] = HUGGINGFACE_API_KEY
-# Make available to langchain_groq
-os.environ["GROQ_API_KEY"] = GROQ_API_KEY
+groq_client = Groq(api_key=GROQ_API_KEY)
 
-# =========================
-# Utility: extract text from PDF
-# =========================
-def pdf_to_text(path_or_bytes) -> str:
+
+@st.cache_resource(show_spinner=True)
+def load_embedding_model() -> SentenceTransformer:
+    """Load the HF embedding model once per session."""
+    return SentenceTransformer(EMBED_MODEL_NAME)
+
+
+embedding_model = load_embedding_model()
+
+
+# =====================================
+# 3) SMALL HELPERS
+# =====================================
+
+def estimate_tokens(text: str) -> int:
+    """Very rough token estimate for display (word-count based)."""
+    if not text:
+        return 0
+    return len(text.split())
+
+
+def clean_think(raw: str) -> str:
     """
-    Accepts a file path or a byte stream (uploaded file .read()) and returns extracted text.
+    Remove <think> ... </think> blocks safely (for models that use them).
+    Groq models generally don't emit these, but it's harmless to keep.
     """
+    while True:
+        start = raw.find("<think>")
+        if start == -1:
+            return raw
+
+        end = raw.find("</think>", start)
+        if end == -1:
+            return raw[:start]
+
+        raw = raw[:start] + raw[end + len("</think>") :]
+
+
+def split_text(text: str, chunk_size: int = 800, overlap: int = 200) -> List[str]:
+    """Simple character-based chunking with overlap."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    chunks: List[str] = []
+    start = 0
+    length = len(text)
+
+    while start < length:
+        end = min(start + chunk_size, length)
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        start += chunk_size - overlap
+
+    return chunks
+
+
+def load_pdf_from_path(path: str, label_prefix: str) -> List[Dict[str, Any]]:
+    """Load and chunk a single PDF from disk."""
+    docs: List[Dict[str, Any]] = []
     try:
-        if isinstance(path_or_bytes, (bytes, bytearray)):
-            # write to temp file for PyPDF2
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-                tmp.write(path_or_bytes)
-                tmp_path = tmp.name
-            reader = PdfReader(tmp_path)
-            # optional: delete tmp file later
-            os.unlink(tmp_path)
-        else:
-            reader = PdfReader(path_or_bytes)
-
-        texts = []
-        for pageno, page in enumerate(reader.pages):
-            try:
-                texts.append(page.extract_text() or "")
-            except Exception:
-                # best-effort, skip page if extraction fails
-                continue
-        return "\n\n".join(texts)
+        reader = PdfReader(path)
     except Exception as e:
-        st.error(f"Failed to read PDF: {e}")
-        return ""
+        st.warning(f"⚠️ Could not read PDF '{path}': {e}")
+        return docs
 
-# =========================
-# RAG: indexing / embeddings
-# =========================
-EMBEDDING_MODEL = "all-MiniLM-L6-v2"  # small, practical; change if you prefer
-CHUNK_SIZE = 1000
-CHUNK_OVERLAP = 200
+    for page_num, page in enumerate(reader.pages, start=1):
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            text = ""
+        text = text.strip()
+        if not text:
+            continue
 
-def create_vectorstore_from_texts(texts: List[str], metadatas: List[dict]):
-    emb = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
-    docs = []
-    for t, m in zip(texts, metadatas):
-        docs.append({"page_content": t, "metadata": m})
-    # Using FAISS from langchain_community.vectorstores
-    vectorstore = FAISS.from_documents(documents=docs, embedding=emb)
-    return vectorstore
-
-def split_text_and_build_docs(source_text: str, metadata: dict) -> List[Tuple[str, dict]]:
-    splitter = CharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
-    chunks = splitter.split_text(source_text)
-    docs = []
-    for i, chunk in enumerate(chunks):
-        m = metadata.copy()
-        m["_chunk"] = i
-        docs.append((chunk, m))
+        for chunk in split_text(text):
+            docs.append(
+                {
+                    "text": chunk,
+                    "source": f"{label_prefix}{os.path.basename(path)} - page {page_num}",
+                }
+            )
     return docs
 
-# =========================
-# Session state initialization
-# =========================
-if "vectorstore" not in st.session_state:
-    st.session_state.vectorstore = None
-if "indexed_files" not in st.session_state:
-    st.session_state.indexed_files = set()
-if "docs_count" not in st.session_state:
-    st.session_state.docs_count = 0
-if "qa_chain" not in st.session_state:
-    st.session_state.qa_chain = None
 
-# =========================
-# UI Layout
-# =========================
-st.title("📚 PDF RAG Chat — Groq + HuggingFace")
-st.write("Upload PDFs or place PDFs in the `data/` folder. The app will create embeddings and allow you to ask questions grounded in your PDFs.")
+def load_pdfs_from_dir(folder_path: str) -> List[Dict[str, Any]]:
+    """Load & chunk all PDFs from a local folder."""
+    docs: List[Dict[str, Any]] = []
+    if not os.path.isdir(folder_path):
+        return docs
 
-col_left, col_right = st.columns([1, 2])
+    for filename in os.listdir(folder_path):
+        if filename.lower().endswith(".pdf"):
+            full_path = os.path.join(folder_path, filename)
+            docs.extend(load_pdf_from_path(full_path, label_prefix="data/"))
+    return docs
 
-with col_left:
-    st.header("Indexing")
-    st.write("1) Upload PDFs or 2) Index `data/` folder (preloaded).")
-    uploaded_files = st.file_uploader("Upload PDF(s)", type=["pdf"], accept_multiple_files=True)
 
-    reindex = st.button("Rebuild index from scratch (clear & re-index data/ + uploaded)")
-    only_index_data_folder = st.button("Index PDFs in `data/` folder (no uploaded files)")
-
-    st.markdown("---")
-    st.write(f"Indexed documents: **{st.session_state.docs_count}**")
-    if st.session_state.vectorstore:
-        st.write("Vectorstore: in-memory (session).")
-        if st.button("Clear index"):
-            st.session_state.vectorstore = None
-            st.session_state.indexed_files = set()
-            st.session_state.docs_count = 0
-            st.session_state.qa_chain = None
-            st.experimental_rerun()
-
-with col_right:
-    st.header("Chat")
-    st.write("Ask a question and results will be retrieved from the indexed PDFs.")
-    user_query = st.chat_input("Type your question here...")
-
-# =========================
-# Helper to gather files to index
-# =========================
-def gather_files_to_index(use_data_folder: bool, uploaded_files_list):
-    files = []
-    # 1) data folder
-    if use_data_folder:
-        data_dir = Path("data")
-        if data_dir.exists():
-            for p in data_dir.glob("**/*.pdf"):
-                if p.is_file():
-                    files.append({"source": str(p), "type": "path"})
-    # 2) uploaded
-    for up in uploaded_files_list or []:
-        files.append({"source": up, "type": "uploaded"})
-    return files
-
-# =========================
-# Build / rebuild vectorstore
-# =========================
-def build_or_update_index(files: List[dict], reset: bool = False):
-    """
-    files: list of dicts with {'source': path_or_uploaded_file, 'type': 'path'|'uploaded'}
-    reset: if True, start from empty
-    """
-    if reset or st.session_state.vectorstore is None:
-        texts = []
-        metadatas = []
-        # new index from scratch
-    else:
-        # we will append to existing index by recreating a combined index
-        # extract existing docs to memory first (FAISS has no direct 'add_documents' here reliably),
-        # so we reconstruct using existing docs + new ones.
-        existing_docs = st.session_state.vectorstore.docs if hasattr(st.session_state.vectorstore, "docs") else []
-        texts = [d.page_content for d in existing_docs]  # type: ignore
-        metadatas = [d.metadata for d in existing_docs]  # type: ignore
-
-    new_docs_added = 0
-
-    for f in files:
-        src = f["source"]
-        identifier = None
+def load_pdfs_from_uploaded(uploaded_files: List["st.runtime.uploaded_file_manager.UploadedFile"]) -> List[Dict[str, Any]]:
+    """Load & chunk uploaded PDFs."""
+    docs: List[Dict[str, Any]] = []
+    for up in uploaded_files:
         try:
-            if f["type"] == "path":
-                identifier = str(src)
-                if identifier in st.session_state.indexed_files and not reset:
-                    st.info(f"Skipping already indexed file: {identifier}")
-                    continue
-                raw_text = pdf_to_text(str(src))
-            else:
-                # uploaded file: file-like
-                identifier = getattr(src, "name", None) or str(hash(src))
-                if identifier in st.session_state.indexed_files and not reset:
-                    st.info(f"Skipping already indexed uploaded file: {identifier}")
-                    continue
-                raw_bytes = src.read()
-                raw_text = pdf_to_text(raw_bytes)
+            file_bytes = up.read()
+            reader = PdfReader(BytesIO(file_bytes))
         except Exception as e:
-            st.error(f"Error reading {identifier}: {e}")
+            st.warning(f"⚠️ Could not read uploaded PDF '{up.name}': {e}")
             continue
 
-        if not raw_text.strip():
-            st.warning(f"No text found in {identifier}")
-            continue
-
-        docs = split_text_and_build_docs(raw_text, {"source": identifier})
-        for chunk_text, meta in docs:
-            texts.append(chunk_text)
-            metadatas.append(meta)
-            new_docs_added += 1
-
-        st.session_state.indexed_files.add(identifier)
-
-    if new_docs_added == 0 and st.session_state.vectorstore is not None:
-        st.success("No new documents added.")
-        return
-
-    if len(texts) == 0:
-        st.info("No texts to index.")
-        return
-
-    with st.spinner("Creating embeddings and building FAISS index (this can take a little while)..."):
-        vs = create_vectorstore_from_texts(texts, metadatas)
-        st.session_state.vectorstore = vs
-        st.session_state.docs_count = len(texts)
-        st.success(f"Indexed {new_docs_added} new chunks (total chunks: {st.session_state.docs_count}).")
-        # create retriever and QA chain
-        retriever = vs.as_retriever(search_kwargs={"k": 3})
-        # Use Groq Chat LLM
-        llm = ChatGroq(model_name="openai/gpt-oss-20b", groq_api_key=GROQ_API_KEY, temperature=0)
-        qa = RetrievalQA.from_chain_type(llm=llm, chain_type="stuff", retriever=retriever, return_source_documents=True)
-        st.session_state.qa_chain = qa
-
-# =========================
-# React to index actions
-# =========================
-# Rebuild from scratch (clear)
-if reindex:
-    files = gather_files_to_index(use_data_folder=True, uploaded_files_list=uploaded_files)
-    build_or_update_index(files=files, reset=True)
-
-# Index only data/ folder
-if only_index_data_folder:
-    files = gather_files_to_index(use_data_folder=True, uploaded_files_list=[])
-    build_or_update_index(files=files, reset=False)
-
-# If user uploaded files and didn't press only_index_data_folder, automatically add them (incremental)
-if uploaded_files:
-    files = gather_files_to_index(use_data_folder=False, uploaded_files_list=uploaded_files)
-    build_or_update_index(files=files, reset=False)
-
-# If there is a `data/` folder and nothing indexed yet, auto-index it on startup (optional)
-if not st.session_state.vectorstore:
-    data_dir = Path("data")
-    if data_dir.exists() and any(data_dir.glob("**/*.pdf")):
-        # index silently on first load
-        files = gather_files_to_index(use_data_folder=True, uploaded_files_list=[])
-        build_or_update_index(files=files, reset=False)
-
-# =========================
-# Chat handling
-# =========================
-if user_query:
-    if st.session_state.qa_chain is None:
-        st.error("No index / QA chain ready. Upload PDFs or index the `data/` folder first.")
-    else:
-        with st.chat_message("user"):
-            st.markdown(user_query)
-
-        with st.chat_message("assistant"):
-            # run retrival-augmented QA
+        for page_num, page in enumerate(reader.pages, start=1):
             try:
-                result = st.session_state.qa_chain({"query": user_query})
-            except Exception as e:
-                st.error(f"Error while querying LLM / retriever: {e}")
-                st.session_state.messages = st.session_state.get("messages", [])
-                st.write("Try re-indexing or check your API keys.")
-            else:
-                answer = result.get("result") or result.get("answer") or str(result)
-                st.markdown(answer)
+                text = page.extract_text() or ""
+            except Exception:
+                text = ""
+            text = text.strip()
+            if not text:
+                continue
 
-                # show source documents
-                src_docs = result.get("source_documents", [])
-                if src_docs:
-                    st.markdown("**Sources:**")
-                    for doc in src_docs:
-                        meta = getattr(doc, "metadata", {}) or {}
-                        source = meta.get("source", "unknown")
-                        chunk_id = meta.get("_chunk", None)
-                        snippet = doc.page_content[:600].replace("\n", " ")
-                        st.markdown(f"- **{source}** (chunk: {chunk_id}) — {snippet}...")
-                else:
-                    st.info("No source documents returned.")
+            for chunk in split_text(text):
+                docs.append(
+                    {
+                        "text": chunk,
+                        "source": f"upload/{up.name} - page {page_num}",
+                    }
+                )
+    return docs
 
-# =========================
-# Small footer / tips
-# =========================
-st.markdown("---")
-st.write(
-    "Tips: 1) Put PDFs into `data/` for automatic indexing on app start. "
-    "2) Rebuild index to clear old files. 3) Use small embedding model (all-MiniLM-L6-v2) for fast, cheap vectors."
+
+def build_faiss_index(docs: List[Dict[str, Any]]):
+    """Build a FAISS index + metadata from a list of doc dicts."""
+    if not docs:
+        return None, [], []
+
+    texts = [d["text"] for d in docs]
+    metadatas = [{"source": d["source"]} for d in docs]
+
+    embeddings = embedding_model.encode(
+        texts,
+        show_progress_bar=True,
+        normalize_embeddings=True,
+    )
+    embeddings = np.asarray(embeddings, dtype="float32")
+    dim = embeddings.shape[1]
+
+    index = faiss.IndexFlatIP(dim)
+    index.add(embeddings)
+
+    return index, texts, metadatas
+
+
+def ensure_rag_index(uploaded_files: Optional[List["st.runtime.uploaded_file_manager.UploadedFile"]] = None):
+    """
+    Build / rebuild the FAISS index when:
+    - First run
+    - Uploaded PDFs changed (names + sizes)
+    """
+    uploaded_files = uploaded_files or []
+
+    # Represent uploads by (name, size) so we can detect changes
+    uploaded_id = [(f.name, f.size) for f in uploaded_files]
+    prev_uploaded_id = st.session_state.get("uploaded_file_ids")
+
+    need_rebuild = False
+    if "faiss_index" not in st.session_state:
+        need_rebuild = True
+    elif uploaded_id != prev_uploaded_id:
+        need_rebuild = True
+
+    if not need_rebuild:
+        return
+
+    with st.spinner("🔧 Building vector index from PDFs..."):
+        docs: List[Dict[str, Any]] = []
+        # Base PDFs from data/ folder
+        docs.extend(load_pdfs_from_dir(DATA_FOLDER))
+        # Uploaded PDFs
+        if uploaded_files:
+            docs.extend(load_pdfs_from_uploaded(uploaded_files))
+
+        if docs:
+            index, texts, metadatas = build_faiss_index(docs)
+            st.session_state.faiss_index = index
+            st.session_state.texts = texts
+            st.session_state.metadatas = metadatas
+            st.session_state.rag_num_chunks = len(texts)
+            st.session_state.rag_num_docs = len(
+                {m["source"].split(" - page")[0] for m in metadatas}
+            )
+        else:
+            st.session_state.faiss_index = None
+            st.session_state.texts = []
+            st.session_state.metadatas = []
+            st.session_state.rag_num_chunks = 0
+            st.session_state.rag_num_docs = 0
+
+        st.session_state.uploaded_file_ids = uploaded_id
+
+
+def get_relevant_chunks(query: str, k: int = 4) -> List[Dict[str, Any]]:
+    """Return top-k relevant chunks from FAISS index."""
+    index = st.session_state.get("faiss_index")
+    texts = st.session_state.get("texts") or []
+    metadatas = st.session_state.get("metadatas") or []
+
+    if index is None or not texts:
+        return []
+
+    k = min(k, len(texts))
+    query_emb = embedding_model.encode(
+        [query],
+        show_progress_bar=False,
+        normalize_embeddings=True,
+    )
+    query_emb = np.asarray(query_emb, dtype="float32")
+
+    distances, indices = index.search(query_emb, k)
+    results: List[Dict[str, Any]] = []
+
+    for score, idx in zip(distances[0], indices[0]):
+        if idx < 0 or idx >= len(texts):
+            continue
+        results.append(
+            {
+                "text": texts[idx],
+                "source": metadatas[idx]["source"],
+                "score": float(score),
+            }
+        )
+
+    return results
+
+
+def build_llm_messages(user_input: str, retrieved_chunks: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """
+    Build messages for Groq LLM: system prompt + (optional) context + chat history.
+    """
+    # Base system message
+    messages: List[Dict[str, str]] = [
+        {"role": "system", "content": BASE_SYSTEM_PROMPT}
+    ]
+
+    # Inject context as a separate system message (only for this turn)
+    if retrieved_chunks:
+        context_block = "\n\n---\n\n".join(c["text"] for c in retrieved_chunks)
+        messages.append(
+            {
+                "role": "system",
+                "content": f"Here is context extracted from PDF documents:\n\n{context_block}",
+            }
+        )
+
+    # Add prior conversation (excluding any stored system messages)
+    for msg in st.session_state.messages:
+        if msg["role"] in ("user", "assistant"):
+            messages.append({"role": msg["role"], "content": msg["content"]})
+
+    # The latest user message is already in st.session_state.messages
+    # so we don't need to append it again.
+
+    return messages
+
+
+# =====================================
+# 4) UI LAYOUT: HEADER & SIDEBAR
+# =====================================
+
+st.markdown(
+    "<h1 style='text-align:center;'>📚 RAG Chat over PDFs</h1>",
+    unsafe_allow_html=True,
 )
+st.markdown(
+    "<p style='text-align:center;'>Embeddings by Hugging Face · LLM by Groq · Chat over local & uploaded PDFs</p>",
+    unsafe_allow_html=True,
+)
+st.write("---")
+
+# Sidebar
+st.sidebar.title("Settings & Files")
+
+uploaded_files = st.sidebar.file_uploader(
+    "Upload PDF files",
+    type=["pdf"],
+    accept_multiple_files=True,
+    help="These will be merged with any PDFs found in the `data/` folder.",
+)
+
+# Build / update vector index
+ensure_rag_index(uploaded_files)
+
+num_docs = st.session_state.get("rag_num_docs", 0)
+num_chunks = st.session_state.get("rag_num_chunks", 0)
+
+if num_docs:
+    st.sidebar.success(
+        f"Indexed **{num_docs}** PDFs\n\nChunks in index: **{num_chunks}**"
+    )
+else:
+    st.sidebar.info(
+        "No PDFs found yet. Add PDFs to the `data/` folder or upload some here."
+    )
+
+# Reset chat
+if st.sidebar.button("Reset conversation"):
+    st.session_state.messages = []
+    st.experimental_rerun()
+
+
+# =====================================
+# 5) INIT SESSION STATE
+# =====================================
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+# =====================================
+# 6) RENDER CHAT HISTORY
+# =====================================
+
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+
+
+# =====================================
+# 7) HANDLE NEW USER MESSAGE + RAG + GROQ
+# =====================================
+
+user_input = st.chat_input("Ask something about your PDFs (or anything)...")
+
+if user_input:
+    # 1) Store and render user message
+    st.session_state.messages.append({"role": "user", "content": user_input})
+    with st.chat_message("user"):
+        st.markdown(user_input)
+
+    # 2) Retrieve context from vector index
+    retrieved_chunks = get_relevant_chunks(user_input, k=4)
+
+    # 3) Prepare streaming reply
+    raw_reply = ""
+    visible_reply = ""
+    output_tokens = 0
+
+    with st.chat_message("assistant"):
+        text_placeholder = st.empty()
+        tokens_placeholder = st.empty()
+
+        # We'll display sources after streaming finishes
+        try:
+            messages_for_llm = build_llm_messages(user_input, retrieved_chunks)
+
+            stream = groq_client.chat.completions.create(
+                model=GROQ_MODEL_NAME,
+                messages=messages_for_llm,
+                temperature=0.2,
+                max_tokens=1024,
+                stream=True,
+            )
+
+            for chunk in stream:
+                choice = chunk.choices[0]
+                delta = getattr(choice, "delta", None)
+                if not delta or not delta.content:
+                    continue
+
+                raw_reply += delta.content
+                visible_reply = clean_think(raw_reply)
+
+                text_placeholder.markdown(visible_reply)
+                output_tokens = estimate_tokens(visible_reply)
+                tokens_placeholder.caption(
+                    f"Output tokens (approx): {output_tokens}"
+                )
+
+        except Exception as e:
+            visible_reply = f"⚠️ Error from Groq model: {e}"
+            text_placeholder.markdown(visible_reply)
+            output_tokens = estimate_tokens(visible_reply)
+            tokens_placeholder.caption(
+                f"Output tokens (approx): {output_tokens}"
+            )
+
+        # 4) Show retrieved sources under the answer (if any)
+        if retrieved_chunks:
+            with st.expander("📎 Retrieved context (top matches)", expanded=False):
+                for i, c in enumerate(retrieved_chunks, start=1):
+                    st.markdown(f"**{i}. {c['source']}**  \nScore: `{c['score']:.3f}`")
+                    st.markdown(c["text"][:700] + ("..." if len(c["text"]) > 700 else ""))
+                    st.markdown("---")
+
+    # 5) Save final assistant reply
+    st.session_state.messages.append(
+        {"role": "assistant", "content": visible_reply}
+    )
