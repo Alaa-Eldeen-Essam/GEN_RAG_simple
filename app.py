@@ -1,316 +1,191 @@
 import os
 import streamlit as st
-import tempfile
-import pdfplumber
-import docx
-import requests
-from dotenv import load_dotenv
-from huggingface_hub import InferenceClient
+from openai import OpenAI
 
-from langchain_text_splitters import CharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain.embeddings.base import Embeddings
-from langchain_groq import ChatGroq
-from langchain.chains import RetrievalQA
-from langchain_core.prompts import PromptTemplate
+# =========================
+# 1) API KEY SETUP
+# =========================
 
+HUGGINGFACE_API_KEY = st.secrets.get(
+    "HUGGINGFACE_API_KEY", os.getenv("HUGGINGFACE_API_KEY", "")
+)
 
-class HFRouterEmbeddings(Embeddings):
-    def __init__(self, model: str, api_key: str):
-        self.model = model
-        self.api_key = api_key
-        self.url = f"https://router.huggingface.co/hf-inference/embeddings/{model}"
+if not HUGGINGFACE_API_KEY:
+    st.error(
+        "❌ Missing HUGGINGFACE_API_KEY. Set it as an environment variable or Streamlit secret."
+    )
+    st.stop()
 
-    def _embed(self, texts):
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        payload = {"inputs": texts}
+client = OpenAI(
+    base_url="https://router.huggingface.co/v1",
+    api_key=HUGGINGFACE_API_KEY,
+)
 
-        res = requests.post(self.url, headers=headers, json=payload)
-        if res.status_code != 200:
-            raise ValueError(f"HF embeddings error {res.status_code}: {res.text}")
+# =========================
+# 2) PAGE CONFIG
+# =========================
 
-        data = res.json()
-        return data["embeddings"]
-
-    def embed_query(self, text: str):
-        return self._embed([text])[0]
-
-    def embed_documents(self, texts):
-        return self._embed(texts)
-
-# ==========================================================
-# 1) STREAMLIT CONFIG + UI STYLES
-# ==========================================================
-
-st.set_page_config(page_title="AI RAG Knowledge Chat", page_icon="📚", layout="wide")
-load_dotenv()
+st.set_page_config(
+    page_title="My HF Chatbot",
+    page_icon="🤖",
+    layout="centered",
+)
 
 st.markdown(
+    "<h1 style='text-align:center;'>🎯 MY AI APPLICATION</h1>",
+    unsafe_allow_html=True,
+)
+st.write("---")
+
+# =========================
+# 3) AVAILABLE MODELS
+# =========================
+
+MODELS = {
+    "Qwen/Qwen3-32B": "Qwen/Qwen3-32B",
+    "Qwen/Qwen3-Next-80B-A3B-Instruct": "Qwen/Qwen3-Next-80B-A3B-Instruct",
+    "google/gemma-2-2b-it": "google/gemma-2-2b-it",
+    "Qwen/Qwen2.5-7B-Instruct": "Qwen/Qwen2.5-7B-Instruct",
+}
+
+# =========================
+# 4) HELPERS
+# =========================
+
+
+def estimate_tokens(text: str) -> int:
+    """Very rough token estimate for display."""
+    if not text:
+        return 0
+    return len(text.split())
+
+
+def clean_think(raw: str) -> str:
     """
-    <style>
-    .stApp {
-        background: radial-gradient(circle at 10% 20%, #1e293b 0, #0f172a 45%, #020617 100%);
-        color: #e5e7eb;
-    }
-    header, footer {visibility: hidden;}
-    .rag-title {
-        text-align:center;
-        font-size: 3rem;
-        font-weight: 900;
-        background: linear-gradient(90deg, #0ea5e9, #a855f7, #fb923c);
-        -webkit-background-clip: text;
-        color: transparent;
-    }
-    .bubble-user {background: linear-gradient(135deg,#22c55e,#16a34a);padding:10px;border-radius:10px;}
-    .bubble-assistant {background: #0f172a;padding:10px;border-radius:10px;border:1px solid #334155;}
-    </style>
-    """,
-    unsafe_allow_html=True
+    Remove <think> ... </think> blocks safely.
+
+    - If <think> starts and not closed yet -> hide from <think> onwards.
+    - If both tags exist -> cut the whole block.
+    - Supports multiple blocks.
+    """
+    while True:
+        start = raw.find("<think>")
+        if start == -1:
+            return raw
+
+        end = raw.find("</think>", start)
+        if end == -1:
+            # open but not closed yet: hide everything from <think> onwards
+            return raw[:start]
+
+        # remove this block and loop in case of more
+        raw = raw[:start] + raw[end + len("</think>") :]
+
+
+# =========================
+# 5) SIDEBAR: MODEL + SYSTEM PROMPT
+# =========================
+
+st.sidebar.title("Settings")
+
+selected_model = st.sidebar.selectbox(
+    "Choose model",
+    options=list(MODELS.keys()),
+    index=0,
 )
 
-st.markdown("<div class='rag-title'>RAG Knowledge Chat</div>", unsafe_allow_html=True)
-st.caption("Multi-file PDF/DOCX/TXT RAG with memory + Groq + HF Embeddings (Cloud Safe)")
-
-
-# ==========================================================
-# 2) API KEYS
-# ==========================================================
-
-def _secret(key):
-    try:
-        return st.secrets[key]
-    except:
-        return os.getenv(key)
-
-GROQ_API_KEY = _secret("GROQ_API_KEY")
-HF_API_KEY = _secret("HF_API_KEY")
-
-if not GROQ_API_KEY:
-    st.error("Missing GROQ_API_KEY")
-    st.stop()
-
-if not HF_API_KEY:
-    st.error("Missing HF_API_KEY")
-    st.stop()
-
-
-# ==========================================================
-# 3) WORKING HF EMBEDDINGS (using feature_extraction)
-# ==========================================================
-
-class HFWorkingEmbeddings(Embeddings):
-    """Uses your tested working HF embedding call."""
-
-    def __init__(self, model: str, api_key: str):
-        self.model = model
-        self.client = InferenceClient(api_key=api_key)
-
-    def _flatten(self, v):
-        if isinstance(v, list) and len(v) > 0 and isinstance(v[0], list):
-            return v[0]  # flatten one nesting level
-        return v
-
-    def embed_query(self, text: str):
-        vec = self.client.feature_extraction(text, model=self.model)
-        return self._flatten(vec)
-
-    def embed_documents(self, texts):
-        return [self._flatten(self.client.feature_extraction(t, model=self.model)) for t in texts]
-
-
-# ==========================================================
-# 4) MEMORY
-# ==========================================================
-
-if "memory" not in st.session_state:
-    st.session_state.memory = {"name": None, "language": "auto", "topics": {}}
-
-
-# ==========================================================
-# 5) SYSTEM PROMPT
-# ==========================================================
-
-BASE_SYSTEM_PROMPT = """
-You are an AI RAG assistant. Only answer using the provided document context.
-
-If answer is not found, reply:
-"المعلومة مش موجودة في الملفات اللي رفعتها"
-
-Memory:
-- Name: {name}
-- Language: {lang}
-- Topics: {topics}
-"""
-
-PROMPT_TEMPLATE = """
-{system_prompt}
-
------- CONTEXT ------
-{context}
----------------------
-
-QUESTION: {question}
-
-FINAL ANSWER:
-"""
-
-
-# ==========================================================
-# 6) FILE PROCESSORS
-# ==========================================================
-
-def read_pdf(path):
-    text = ""
-    with pdfplumber.open(path) as pdf:
-        for p in pdf.pages:
-            t = p.extract_text()
-            if t:
-                text += t + "\n"
-    return text
-
-def read_docx(path):
-    doc = docx.Document(path)
-    return "\n".join([p.text for p in doc.paragraphs])
-
-def process_files(files):
-    combined = ""
-    for f in files:
-        temp = os.path.join(tempfile.gettempdir(), f.name)
-        with open(temp, "wb") as tmp:
-            tmp.write(f.read())
-
-        if f.name.endswith(".pdf"):
-            combined += read_pdf(temp)
-        elif f.name.endswith(".docx"):
-            combined += read_docx(temp)
-        else:
-            combined += open(temp, encoding="utf-8", errors="ignore").read()
-
-    return combined
-
-
-# ==========================================================
-# 7) FAISS VECTORSTORE
-# ==========================================================
-
-@st.cache_resource(show_spinner="Embedding & indexing files...")
-def build_vectorstore(text):
-
-    splitter = CharacterTextSplitter(chunk_size=300, chunk_overlap=50)
-    docs = splitter.create_documents([text])
-
-    embedder = HFRouterEmbeddings(
-    model="intfloat/multilingual-e5-small",
-    api_key=HF_API_KEY
+default_prompt = (
+    "You are a helpful AI assistant. You understand Arabic and Egyptian dialect (العامية المصرية) very well."
+    if selected_model == "Qwen/Qwen2.5-7B-Instruct"
+    else "You are a helpful AI assistant. Provide complete, well-structured answers."
 )
-    # Test
-    test = embedder.embed_query("hello world")
-    if not test:
-        raise ValueError("HF embedding returned empty vector.")
 
-    return FAISS.from_documents(docs, embedder)
+system_prompt = st.sidebar.text_area(
+    "System prompt",
+    value=default_prompt,
+    help="Controls how the model behaves.",
+)
 
+# Init session state
+if "messages" not in st.session_state:
+    st.session_state.messages = [{"role": "system", "content": system_prompt}]
 
-# ==========================================================
-# 8) SIDEBAR
-# ==========================================================
+# Keep system prompt synced with first message
+if (
+    st.session_state.messages
+    and st.session_state.messages[0]["role"] == "system"
+    and st.session_state.messages[0]["content"] != system_prompt
+):
+    st.session_state.messages[0]["content"] = system_prompt
 
-with st.sidebar:
-    st.subheader("Upload Files")
-    uploaded = st.file_uploader("PDF / DOCX / TXT", type=["pdf", "docx", "txt"], accept_multiple_files=True)
+# Reset button
+if st.sidebar.button("Reset conversation"):
+    st.session_state.messages = [{"role": "system", "content": system_prompt}]
+    st.experimental_rerun()
 
-    st.write("---")
-    if st.button("Reset Chat"):
-        st.session_state.chat = []
-        st.rerun()
+# =========================
+# 6) RENDER CHAT HISTORY
+# =========================
 
-    if st.button("Reset Memory"):
-        st.session_state.memory = {"name": None, "language": "auto", "topics": {}}
-        st.success("Memory cleared.")
+for msg in st.session_state.messages:
+    if msg["role"] == "user":
+        with st.chat_message("user"):
+            st.markdown(msg["content"])
+    elif msg["role"] == "assistant":
+        with st.chat_message("assistant"):
+            st.markdown(msg["content"])
 
+# =========================
+# 7) USER INPUT + STREAMING RESPONSE
+# =========================
 
-# ==========================================================
-# 9) VECTORIZE FILES
-# ==========================================================
+user_input = st.chat_input("Type your message...")
 
-if not uploaded:
-    st.info("📥 Upload files to begin.")
-    st.stop()
+if user_input:
+    # 1) Add user message
+    st.session_state.messages.append({"role": "user", "content": user_input})
 
-full_text = process_files(uploaded)
+    with st.chat_message("user"):
+        st.markdown(user_input)
 
-try:
-    vectorstore = build_vectorstore(full_text)
-except Exception as e:
-    st.error(f"Embedding error: {e}")
-    st.stop()
+    # 2) Prepare streaming containers
+    raw_reply = ""  # raw stream (may contain <think>)
+    visible_reply = ""  # cleaned, what we show
+    output_tokens = 0
 
-retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
+    with st.chat_message("assistant"):
+        text_placeholder = st.empty()
+        tokens_placeholder = st.empty()
 
-llm = ChatGroq(model="openai/gpt-oss-20b", groq_api_key=GROQ_API_KEY, temperature=0)
+        try:
+            stream = client.chat.completions.create(
+                model=MODELS[selected_model],
+                messages=st.session_state.messages,
+                max_tokens=2048,  # give it space so it doesn't cut early
+                stream=True,
+            )
 
+            for chunk in stream:
+                delta = chunk.choices[0].delta
+                if not delta or not delta.content:
+                    continue
 
-# ==========================================================
-# 10) CHAT SESSION
-# ==========================================================
+                # accumulate raw text
+                raw_reply += delta.content
 
-if "chat" not in st.session_state:
-    st.session_state.chat = []
+                # clean <think> blocks on each update
+                visible_reply = clean_think(raw_reply)
 
+                # update UI
+                text_placeholder.markdown(visible_reply)
+                output_tokens = estimate_tokens(visible_reply)
+                tokens_placeholder.caption(f"Output tokens (approx): {output_tokens}")
 
-def learn_memory(q):
-    ql = q.lower()
+        except Exception as e:
+            visible_reply = f"⚠️ Error from model: {e}"
+            text_placeholder.markdown(visible_reply)
+            output_tokens = estimate_tokens(visible_reply)
+            tokens_placeholder.caption(f"Output tokens (approx): {output_tokens}")
 
-    if "my name is" in ql:
-        st.session_state.memory["name"] = ql.split("my name is", 1)[1].strip()
-
-    if "انا اسمي" in ql:
-        st.session_state.memory["name"] = ql.split("انا اسمي", 1)[1].strip()
-
-    for w in ql.split():
-        st.session_state.memory["topics"][w] = st.session_state.memory["topics"].get(w, 0) + 1
-
-
-# Display chat history
-for m in st.session_state.chat:
-    with st.chat_message(m["role"]):
-        bubble = "bubble-user" if m["role"] == "user" else "bubble-assistant"
-        st.markdown(f"<div class='{bubble}'>{m['content']}</div>", unsafe_allow_html=True)
-
-
-# ==========================================================
-# 11) HANDLE NEW USER MESSAGE
-# ==========================================================
-
-query = st.chat_input("Ask your question...")
-
-if query:
-    learn_memory(query)
-
-    st.session_state.chat.append({"role": "user", "content": query})
-
-    system_prompt = BASE_SYSTEM_PROMPT.format(
-        name=st.session_state.memory["name"],
-        lang=st.session_state.memory["language"],
-        topics=st.session_state.memory["topics"],
-    )
-
-    prompt = PromptTemplate(
-        template=PROMPT_TEMPLATE,
-        input_variables=["context", "question"],
-        partial_variables={"system_prompt": system_prompt},
-    )
-
-    qa = RetrievalQA.from_chain_type(
-        llm=llm,
-        retriever=retriever,
-        chain_type="stuff",
-        return_source_documents=True,
-        chain_type_kwargs={"prompt": prompt},
-    )
-
-    result = qa.invoke({"query": query})
-    answer = result["result"]
-
-    st.session_state.chat.append({"role": "assistant", "content": answer})
-    st.rerun()
+    # 3) Save final clean reply
+    st.session_state.messages.append({"role": "assistant", "content": visible_reply})
